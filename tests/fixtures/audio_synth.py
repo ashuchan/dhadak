@@ -119,3 +119,55 @@ def generate_strum_bar(
             sample = buffer[i] + rng.gauss(0.0, noise_rms)
             buffer[i] = max(-1.0, min(1.0, sample))
     return buffer
+
+
+def _require_positive_finite(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"{name} must be a finite positive number, got {type(value).__name__}")
+    result = float(value)
+    if not math.isfinite(result) or result <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {value}")
+    return result
+
+
+def highpass_biquad(
+    samples: Sequence[float] | array,
+    cutoff_hz: float,
+    *,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    q: float = 1.0 / math.sqrt(2.0),
+) -> array:
+    """Apply a pure-stdlib 2nd-order RBJ Butterworth high-pass biquad filter in RAM."""
+    if isinstance(samples, (str, bytes, bytearray)):
+        raise TypeError(f"samples must be a float array or sequence, got {type(samples).__name__}")
+    if isinstance(sample_rate, bool) or not isinstance(sample_rate, int) or sample_rate <= 0:
+        raise ValueError(f"sample_rate must be a positive int, got {sample_rate!r}")
+    fc = _require_positive_finite(cutoff_hz, "cutoff_hz")
+    if fc >= sample_rate * 0.5:
+        raise ValueError(f"cutoff_hz ({fc}) must be < Nyquist ({sample_rate * 0.5})")
+    q_val = _require_positive_finite(q, "q")
+
+    omega = 2.0 * math.pi * fc / sample_rate
+    cos_w = math.cos(omega)
+    alpha = math.sin(omega) / (2.0 * q_val)
+    a0 = 1.0 + alpha
+    b0 = ((1.0 + cos_w) * 0.5) / a0
+    b1 = -(1.0 + cos_w) / a0
+    b2 = b0
+    a1 = (-2.0 * cos_w) / a0
+    a2 = (1.0 - alpha) / a0
+
+    out = array("f", [0.0]) * len(samples)
+    x1 = 0.0
+    x2 = 0.0
+    y1 = 0.0
+    y2 = 0.0
+    for i, raw in enumerate(samples):
+        x0 = float(raw)
+        y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+        x2 = x1
+        x1 = x0
+        y2 = y1
+        y1 = y0
+        out[i] = y0
+    return out
