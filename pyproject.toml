@@ -14,4 +14,18 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra"
+addopts = "-ra --strict-markers"
+markers = [
+    "unit: fast isolated unit tests requiring >=90% line and branch coverage",
+    "integration: real cross-module integration tests using synthetic fixtures",
+    "e2e: black-box end-to-end runner and full-loop checks",
+    "soak: long-running latency, memory, and acoustic soak tests",
+]
+
+[tool.coverage.run]
+branch = true
+omit = ["tests/*"]
+
+[tool.coverage.report]
+show_missing = true
+skip_empty = true
