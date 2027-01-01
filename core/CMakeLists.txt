@@ -8,6 +8,8 @@ set(CMAKE_CXX_VISIBILITY_PRESET hidden)
 set(CMAKE_VISIBILITY_INLINES_HIDDEN ON)
 
 option(DHADAK_ENABLE_SANITIZERS "Enable ASan + UBSan on non-Windows GCC/Clang" OFF)
+option(DHADAK_ENABLE_TSAN "Enable ThreadSanitizer on non-Windows GCC/Clang" OFF)
+option(DHADAK_ENABLE_COVERAGE "Enable gcov line/branch coverage on non-Windows GCC/Clang" OFF)
 
 find_package(Threads REQUIRED)
 
@@ -71,5 +73,29 @@ if(DHADAK_ENABLE_SANITIZERS AND NOT WIN32)
         target_link_options(tutorcore PRIVATE ${DHADAK_SAN_FLAGS})
         target_compile_options(tutorcore_tests PRIVATE ${DHADAK_SAN_FLAGS})
         target_link_options(tutorcore_tests PRIVATE ${DHADAK_SAN_FLAGS})
+    endif()
+endif()
+
+if(DHADAK_ENABLE_TSAN AND NOT WIN32)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        set(DHADAK_TSAN_FLAGS
+            -fsanitize=thread
+            -fno-omit-frame-pointer
+            -g
+        )
+        target_compile_options(tutorcore PRIVATE ${DHADAK_TSAN_FLAGS})
+        target_link_options(tutorcore PRIVATE ${DHADAK_TSAN_FLAGS})
+        target_compile_options(tutorcore_tests PRIVATE ${DHADAK_TSAN_FLAGS})
+        target_link_options(tutorcore_tests PRIVATE ${DHADAK_TSAN_FLAGS})
+    endif()
+endif()
+
+if(DHADAK_ENABLE_COVERAGE AND NOT WIN32)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+        set(DHADAK_COV_FLAGS --coverage -O0 -g)
+        target_compile_options(tutorcore PRIVATE ${DHADAK_COV_FLAGS})
+        target_link_options(tutorcore PRIVATE --coverage)
+        target_compile_options(tutorcore_tests PRIVATE ${DHADAK_COV_FLAGS})
+        target_link_options(tutorcore_tests PRIVATE --coverage)
     endif()
 endif()

@@ -1,0 +1,95 @@
+{
+  "version": 6,
+  "cmakeMinimumRequired": {
+    "major": 3,
+    "minor": 25,
+    "patch": 0
+  },
+  "configurePresets": [
+    {
+      "name": "base",
+      "hidden": true,
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
+      }
+    },
+    {
+      "name": "linux-ci-base",
+      "hidden": true,
+      "inherits": "base",
+      "condition": {
+        "type": "equals",
+        "lhs": "${hostSystemName}",
+        "rhs": "Linux"
+      },
+      "cacheVariables": {
+        "CMAKE_CXX_COMPILER_LAUNCHER": "ccache"
+      }
+    },
+    {
+      "name": "dev-fast",
+      "displayName": "Dev Fast (incremental)",
+      "description": "Fast cross-platform incremental local builds with Ninja.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug"
+      }
+    },
+    {
+      "name": "ci-asan-ubsan",
+      "displayName": "CI ASan + UBSan",
+      "description": "Memory safety and undefined behavior gate on Linux GCC/Clang.",
+      "inherits": "linux-ci-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "DHADAK_ENABLE_SANITIZERS": "ON",
+        "DHADAK_ENABLE_TSAN": "OFF",
+        "DHADAK_ENABLE_COVERAGE": "OFF"
+      }
+    },
+    {
+      "name": "ci-tsan",
+      "displayName": "CI ThreadSanitizer",
+      "description": "Dedicated lock-free concurrency gate for dual SPSC ring buffers.",
+      "inherits": "linux-ci-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "DHADAK_ENABLE_SANITIZERS": "OFF",
+        "DHADAK_ENABLE_TSAN": "ON",
+        "DHADAK_ENABLE_COVERAGE": "OFF"
+      }
+    },
+    {
+      "name": "ci-coverage",
+      "displayName": "CI C++ Coverage (gcovr)",
+      "description": "Line and branch coverage build for core/src (>=90% line and branch gate).",
+      "inherits": "linux-ci-base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "DHADAK_ENABLE_SANITIZERS": "OFF",
+        "DHADAK_ENABLE_TSAN": "OFF",
+        "DHADAK_ENABLE_COVERAGE": "ON"
+      }
+    },
+    {
+      "name": "release-mobile",
+      "displayName": "Release Mobile Baseline",
+      "description": "Optimized hidden-visibility release configuration mirroring mobile builds.",
+      "inherits": "base",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_CXX_VISIBILITY_PRESET": "hidden",
+        "CMAKE_VISIBILITY_INLINES_HIDDEN": "ON"
+      }
+    }
+  ],
+  "buildPresets": [
+    { "name": "dev-fast", "configurePreset": "dev-fast" },
+    { "name": "ci-asan-ubsan", "configurePreset": "ci-asan-ubsan" },
+    { "name": "ci-tsan", "configurePreset": "ci-tsan" },
+    { "name": "ci-coverage", "configurePreset": "ci-coverage" },
+    { "name": "release-mobile", "configurePreset": "release-mobile" }
+  ]
+}

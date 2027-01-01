@@ -8,26 +8,64 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 jobs:
   test-gate:
     runs-on: ubuntu-latest
+    env:
+      DEV_IMAGE: ghcr.io/ashuchan/dhadak-cpp-dev:latest
+      UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+      ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
+      TSAN_OPTIONS: halt_on_error=1:second_deadlock_stack=1
     steps:
       - uses: actions/checkout@v7
+      - uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ runner.os }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json', 'core/CMakeLists.txt', '.devcontainer/Dockerfile') }}
+          restore-keys: |
+            ccache-${{ runner.os }}-
+      - name: Check prebuilt GHCR dev image availability
+        id: dev_image
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GHCR_ACTOR: ${{ github.actor }}
+        run: |
+          if [ -n "$GHCR_TOKEN" ]; then
+            printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GHCR_ACTOR" --password-stdin >/dev/null 2>&1 || true
+          fi
+          if docker pull "$DEV_IMAGE" >/dev/null 2>&1; then
+            echo "available=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "available=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Run checks inside prebuilt dev image
+        if: steps.dev_image.outputs.available == 'true'
+        run: |
+          docker run --rm \
+            --cap-add=SYS_PTRACE \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -e CCACHE_DIR=/workspace/.ccache \
+            -e UBSAN_OPTIONS="$UBSAN_OPTIONS" \
+            -e ASAN_OPTIONS="$ASAN_OPTIONS" \
+            -e TSAN_OPTIONS="$TSAN_OPTIONS" \
+            -v "$GITHUB_WORKSPACE:/workspace" \
+            -w /workspace \
+            "$DEV_IMAGE" \
+            python -B scripts/run_ci_cpp_checks.py
       - uses: actions/setup-python@v5
+        if: steps.dev_image.outputs.available != 'true'
         with:
           python-version: "3.12"
-      - name: Install native C++20 build toolchain if missing
+      - name: Fallback — install toolchain on runner when GHCR image unavailable
+        if: steps.dev_image.outputs.available != 'true'
         run: |
-          if ! command -v cmake >/dev/null 2>&1 || ! command -v ninja >/dev/null 2>&1 || ! command -v g++ >/dev/null 2>&1; then
-            sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build g++
-          fi
-      - name: Install pinned dev tooling
-        run: python -m pip install --upgrade pip && python -m pip install ruff==0.15.15 pytest==9.0.2 pytest-cov==7.1.0
-      - name: Build and test C++20 core (ASan + UBSan)
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends cmake ninja-build g++ ccache gcovr
+          python -m pip install ruff==0.15.15 pytest==9.0.2 pytest-cov==7.1.0
+      - name: Fallback — run Python & C++20 gates directly
+        if: steps.dev_image.outputs.available != 'true'
         env:
-          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-          ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:abort_on_error=1
-        run: python -B scripts/build_core.py --build-dir build/core-sanitizers --sanitizers
-      - name: Run full Dhadak test gate (lint + format + core build + pytest >=90% cov + privacy scan)
-        run: python -B scripts/run_tests.py --suite gate
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: python -B scripts/run_ci_cpp_checks.py

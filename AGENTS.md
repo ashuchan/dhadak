@@ -30,6 +30,7 @@ python -B scripts/build_core.py
 python -B scripts/build_core.py --build-dir build/core-sanitizers --sanitizers
 ruff check .
 ruff format --check .
+cmake --list-presets                       # dev-fast, ci-asan-ubsan, ci-tsan, ci-coverage, release-mobile
 python -B scripts/run_tests.py --suite gate
 python -B scripts/run_tests.py --suite unit
 python -B scripts/run_tests.py --suite integration
