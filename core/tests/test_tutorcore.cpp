@@ -549,6 +549,36 @@ void test_loopback_estimator() {
           ) == DHADAK_STATUS_INVALID_ARG);
 }
 
+void test_c_api_null_and_invalid_guards() {
+    float buf[4] = {0.0F, 0.0F, 0.0F, 0.0F};
+    uint64_t ts = 99U;
+    size_t popped = 99U;
+
+    CHECK(dhadak_session_stop(nullptr) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_session_revoke_permission(nullptr) == DHADAK_STATUS_INVALID_ARG);
+
+    CHECK(dhadak_session_push_mic(nullptr, buf, 4U, 0U) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_session_push_ref(nullptr, buf, 4U, 0U) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_session_pop_mic(nullptr, buf, 4U, &ts, &popped) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(ts == 0U && popped == 0U);
+    ts = 77U;
+    popped = 77U;
+    CHECK(dhadak_session_pop_ref(nullptr, buf, 4U, &ts, &popped) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(ts == 0U && popped == 0U);
+    CHECK(dhadak_session_pop_mic(nullptr, buf, 4U, nullptr, nullptr) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_session_pop_ref(nullptr, buf, 4U, nullptr, nullptr) == DHADAK_STATUS_INVALID_ARG);
+
+    CHECK(dhadak_session_mic_size(nullptr) == 0U);
+    CHECK(dhadak_session_ref_size(nullptr) == 0U);
+    CHECK(dhadak_session_capacity(nullptr) == 0U);
+    CHECK(dhadak_session_dropped_mic(nullptr) == 0U);
+    CHECK(dhadak_session_dropped_ref(nullptr) == 0U);
+    CHECK(dhadak_session_sample_rate_hz(nullptr) == 0U);
+    CHECK(dhadak_session_loopback_source(nullptr) == DHADAK_LOOPBACK_OS_LATENCY_FALLBACK);
+    CHECK(dhadak_session_is_active(nullptr) == 0);
+    CHECK(dhadak_session_is_wiped(nullptr) == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -557,6 +587,7 @@ int main() {
     test_concurrent_spsc_and_control_handshake();
     test_session_policies_and_timestamp_rules();
     test_loopback_estimator();
+    test_c_api_null_and_invalid_guards();
     if (g_failures > 0) {
         std::cerr << "tutorcore_tests FAILED with " << g_failures << " failure(s).\n";
         return 1;
