@@ -47,6 +47,24 @@ def test_build_suite_commands_covers_all_suites_and_rejects_unknown() -> None:
     assert "--cov-fail-under=90" in gate_cmds[2][1]
     assert "--cov-branch" in gate_cmds[2][1]
 
+    gate_with_core = run_tests.build_suite_commands(
+        "gate", "py", ["scripts", "src"], 90.0, False, build_core_command=["py", "-B", "build.py"]
+    )
+    assert [name for name, _ in gate_with_core] == [
+        "ruff-check",
+        "ruff-format",
+        "build-core",
+        "pytest-all",
+    ]
+    all_with_core = run_tests.build_suite_commands(
+        "all", "py", ["scripts"], 90.0, False, build_core_command=["py", "-B", "build.py"]
+    )
+    assert [name for name, _ in all_with_core] == ["build-core", "pytest-all"]
+    unit_with_core = run_tests.build_suite_commands(
+        "unit", "py", ["scripts"], 90.0, False, build_core_command=["py", "-B", "build.py"]
+    )
+    assert [name for name, _ in unit_with_core] == ["pytest-unit"]
+
     no_lint = run_tests.build_suite_commands("gate", "py", ["scripts"], 92.5, True)
     assert [name for name, _ in no_lint] == ["pytest-all"]
     assert "--cov-fail-under=92.5" in no_lint[0][1]
@@ -111,3 +129,24 @@ def test_main_writes_report_and_fails_closed_on_step_error_or_leak(
         rc_leak = run_tests.main(["--suite", "unit", "--repo-root", str(tmp_path)])
     assert rc_leak == 1
     assert "capture.wav" in capsys.readouterr().err
+
+    # Auto-detects core/CMakeLists.txt + scripts/build_core.py for gate suite.
+    (tmp_path / "capture.wav").unlink()
+    (tmp_path / "core").mkdir()
+    (tmp_path / "core" / "CMakeLists.txt").write_text(
+        "cmake_minimum_required(VERSION 3.18)\n", "utf-8"
+    )
+    (tmp_path / "scripts" / "build_core.py").write_text("print('ok')\n", encoding="utf-8")
+    core_report = tmp_path / "out" / "core_report.json"
+    with patch.object(run_tests.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)):
+        rc_core = run_tests.main(
+            ["--suite", "gate", "--repo-root", str(tmp_path), "--json-report", str(core_report)]
+        )
+    assert rc_core == 0
+    core_payload = json.loads(core_report.read_text(encoding="utf-8"))
+    assert [step["name"] for step in core_payload["steps"]] == [
+        "ruff-check",
+        "ruff-format",
+        "build-core",
+        "pytest-all",
+    ]
