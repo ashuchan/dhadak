@@ -1,0 +1,22 @@
+{
+  "name": "Dhadak C++20 & Python Dev",
+  "build": {
+    "dockerfile": "Dockerfile",
+    "context": ".."
+  },
+  "containerEnv": {
+    "CCACHE_DIR": "/workspaces/dhadak/.ccache",
+    "PYTHONDONTWRITEBYTECODE": "1"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "llvm-vs-code-extensions.vscode-clangd",
+        "ms-vscode.cmake-tools",
+        "ms-python.python",
+        "charliermarsh.ruff"
+      ]
+    }
+  },
+  "postCreateCommand": "cmake --list-presets && python -B scripts/run_tests.py --suite gate"
+}

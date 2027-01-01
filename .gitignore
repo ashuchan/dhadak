@@ -244,3 +244,4 @@ __marimo__/
 *.aac
 *.ogg
 *.pcm
+.ccache/
