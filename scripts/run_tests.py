@@ -1,4 +1,9 @@
-"""Cross-platform test, coverage, lint, and raw-media leak gate runner for Dhadak."""
+"""Cross-platform test, coverage, lint, and raw-media leak gate runner for Dhadak.
+
+When `core/CMakeLists.txt` and `scripts/build_core.py` exist, `--suite gate` and
+`--suite all` build and execute `tutorcore_tests` via `scripts/build_core.py` before
+running pytest so ctypes bindings always load a freshly built library.
+"""
 
 from __future__ import annotations
 
@@ -61,12 +66,16 @@ def build_suite_commands(
     coverage_targets: Sequence[str],
     cov_min: float,
     skip_lint: bool,
+    build_core_command: Sequence[str] | None = None,
 ) -> list[tuple[str, list[str]]]:
     """Build ordered (step_name, argv) tuples for the requested test suite."""
     steps: list[tuple[str, list[str]]] = []
     if suite == "gate" and not skip_lint:
         steps.append(("ruff-check", ["ruff", "check", "."]))
         steps.append(("ruff-format", ["ruff", "format", "--check", "."]))
+
+    if suite in ("all", "gate") and build_core_command is not None:
+        steps.append(("build-core", list(build_core_command)))
 
     pytest_base = [python_executable, "-B", "-m", "pytest", "-v"]
     cov_args: list[str] = []
@@ -138,12 +147,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     repo_root = args.repo_root.resolve()
     coverage_targets = detect_coverage_targets(repo_root)
+    build_core_script = repo_root / "scripts" / "build_core.py"
+    build_core_command: list[str] | None = None
+    if (repo_root / "core" / "CMakeLists.txt").is_file() and build_core_script.is_file():
+        build_core_command = [sys.executable, "-B", str(build_core_script)]
     commands = build_suite_commands(
         suite=args.suite,
         python_executable=sys.executable,
         coverage_targets=coverage_targets,
         cov_min=args.cov_min,
         skip_lint=args.skip_lint,
+        build_core_command=build_core_command,
     )
 
     step_results: list[StepResult] = []
