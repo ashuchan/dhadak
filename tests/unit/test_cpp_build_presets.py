@@ -86,7 +86,9 @@ def test_run_ci_cpp_checks_without_and_with_core(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     cmds_no_core = run_ci_cpp_checks.build_ci_commands(tmp_path, "py")
-    assert cmds_no_core == [["py", "-B", "scripts/run_tests.py", "--suite", "gate"]]
+    assert [c.argv for c in cmds_no_core] == [
+        ["py", "-B", "scripts/run_tests.py", "--suite", "gate"]
+    ]
 
     with patch.object(
         run_ci_cpp_checks.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
@@ -103,13 +105,30 @@ def test_run_ci_cpp_checks_without_and_with_core(
         "\n".join(run_ci_cpp_checks.REQUIRED_CORE_OPTIONS) + "\n", encoding="utf-8"
     )
     cmds_with_core = run_ci_cpp_checks.build_ci_commands(tmp_path, "py")
-    assert any("ci-tsan" in c for c in cmds_with_core)
-    assert any("gcovr" in c and "--fail-under-branch" in c for c in cmds_with_core)
+    assert any("ci-tsan" in c.argv for c in cmds_with_core)
+    cov_pytest = [c for c in cmds_with_core if "pytest" in c.argv and c.env_overrides]
+    assert len(cov_pytest) == 1
+    assert "DHADAK_TUTORCORE_PATH" in cov_pytest[0].env_overrides
+    assert cov_pytest[0].env_overrides["DHADAK_TUTORCORE_PATH"].endswith("libtutorcore.so")
+
+    gcovr_cmd = [c.argv for c in cmds_with_core if "gcovr" in c.argv][0]
+    for flag in (
+        "--exclude-throw-branches",
+        "--exclude-unreachable-branches",
+        "--branches",
+        "--fail-under-line",
+        "--fail-under-branch",
+    ):
+        assert flag in gcovr_cmd
 
     with patch.object(
         run_ci_cpp_checks.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
-    ):
+    ) as mock_ok:
         assert run_ci_cpp_checks.main(["--repo-root", str(tmp_path)]) == 0
+    assert any(
+        call.kwargs.get("env") and "DHADAK_TUTORCORE_PATH" in call.kwargs["env"]
+        for call in mock_ok.call_args_list
+    )
 
     with patch.object(
         run_ci_cpp_checks.subprocess, "run", return_value=subprocess.CompletedProcess([], 3)
