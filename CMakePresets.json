@@ -64,7 +64,7 @@
     {
       "name": "ci-coverage",
       "displayName": "CI C++ Coverage (gcovr)",
-      "description": "Line and branch coverage build for core/src (>=90% line and branch gate).",
+      "description": "Line (>=90%) and branch (>=80%, excl. throw/unreachable) coverage build for core/src via gcovr.",
       "inherits": "linux-ci-base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
