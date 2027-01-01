@@ -3,7 +3,9 @@
 #include <memory>
 
 #include "audio_capture_engine.hpp"
+#include "instrument_profile.hpp"
 #include "loopback_estimator.hpp"
+#include "tuner_engine.hpp"
 
 struct dhadak_capture_session_t {
     dhadak::AudioCaptureEngine engine;
@@ -242,6 +244,95 @@ DHADAK_API const char* DHADAK_CALL dhadak_status_message(dhadak_status_t status)
         default:
             return "unknown status";
     }
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_instrument_profile_validate(
+    const dhadak_instrument_profile_t* profile
+) {
+    return dhadak::validate_instrument_profile(profile);
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_instrument_profile_get_seed(
+    const char* profile_id,
+    dhadak_instrument_profile_t* out_profile
+) {
+    return dhadak::get_seed_instrument_profile(profile_id, out_profile);
+}
+
+DHADAK_API size_t DHADAK_CALL dhadak_instrument_profile_seed_count(void) {
+    return dhadak::seed_instrument_profile_count();
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_instrument_profile_seed_id(size_t index) {
+    return dhadak::seed_instrument_profile_id(index);
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_instrument_profile_with_overrides(
+    const dhadak_instrument_profile_t* base_profile,
+    int32_t capo_fret,
+    int32_t handedness,
+    dhadak_instrument_profile_t* out_profile
+) {
+    return dhadak::instrument_profile_with_overrides(
+        base_profile, capo_fret, handedness, out_profile
+    );
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_instrument_profile_target_pitch(
+    const dhadak_instrument_profile_t* profile,
+    uint32_t string_index,
+    int32_t* out_sounding_midi,
+    double* out_target_freq_hz
+) {
+    return dhadak::instrument_profile_target_pitch(
+        profile, string_index, out_sounding_midi, out_target_freq_hz
+    );
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_tuner_detect_pitch(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    double* out_freq_hz,
+    double* out_confidence
+) {
+    try {
+        return dhadak::tuner_detect_pitch(
+            samples, count, sample_rate_hz, out_freq_hz, out_confidence
+        );
+    } catch (...) {
+        if (out_freq_hz != nullptr) {
+            *out_freq_hz = 0.0;
+        }
+        if (out_confidence != nullptr) {
+            *out_confidence = 0.0;
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_tuner_evaluate(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    const dhadak_instrument_profile_t* profile,
+    int32_t target_string_index,
+    dhadak_tune_result_t* out_result
+) {
+    try {
+        return dhadak::tuner_evaluate(
+            samples, count, sample_rate_hz, profile, target_string_index, out_result
+        );
+    } catch (...) {
+        if (out_result != nullptr) {
+            *out_result = dhadak_tune_result_t{};
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_tuner_status_message(int32_t status) {
+    return dhadak::tuner_status_message(status);
 }
 
 }  // extern "C"

@@ -16,6 +16,8 @@ find_package(Threads REQUIRED)
 add_library(tutorcore SHARED
     src/loopback_estimator.cpp
     src/audio_capture_engine.cpp
+    src/instrument_profile.cpp
+    src/tuner_engine.cpp
     src/tutorcore_c_api.cpp
 )
 
