@@ -19,13 +19,18 @@ Never skip a fresh-context `reviewer` pass (always spawn a brand-new reviewer co
 - **Approved Architecture (ADR-0001):** [docs/adr/0001-guitar-ukulele-tutor-architecture.md](docs/adr/0001-guitar-ukulele-tutor-architecture.md)
   - Core v1.0: `Pass 2 APPROVED` (0 Blockers, 0 Majors, 8 tracked implementation Minors).
   - v1.1 Addendum (opt-in 5-Second Wrist Check Burst): `v1.1 Pass 2 APPROVED` (0 Blockers, 0 Majors, 10 tracked implementation Minors).
-- **GitHub Milestone:** `Fast-Track Stage 1` (Units U1–U8, 1–2 week guitar listening & coaching prototype).
+- **Testing Strategy & Phase Gates:** [docs/testing-strategy.md](docs/testing-strategy.md) (4-tier unit/integration/E2E/soak plan, per-task gates for `#1`–`#8`, and phase-promotion criteria).
+- **GitHub Milestone:** `Fast-Track Stage 1` (Units U1–U8 + Stage 1 Integration/E2E Gate, 1–2 week guitar listening & coaching prototype).
 
 ## Development Commands
 
 ```text
 ruff check .
-python -B -m pytest -v
+ruff format --check .
+python -B scripts/run_tests.py --suite gate
+python -B scripts/run_tests.py --suite unit
+python -B scripts/run_tests.py --suite integration
+python -B scripts/run_tests.py --suite e2e
 ```
 
 ## Non-Negotiable Dhadak Domain Boundaries

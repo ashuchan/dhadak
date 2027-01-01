@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned dev tooling
+        run: python -m pip install --upgrade pip && python -m pip install ruff==0.15.15 pytest==9.0.2 pytest-cov==7.1.0
+      - name: Run full Dhadak test gate (lint + format + unit/integration/e2e + >=90% cov + privacy scan)
+        run: python -B scripts/run_tests.py --suite gate

@@ -30,9 +30,15 @@ This repository automatically imports [`ashuchan/agent-kit`](https://github.com/
 - **Local setup (Windows / macOS / Linux):** Keep `agent-kit` cloned as a sibling folder (`../agent-kit`) next to `dhadak` (or register it globally via `python <agent-kit>/scripts/install_local.py`).
 - **Antigravity Remote Linux Pods:** Attach both `ashuchan/dhadak` and `ashuchan/agent-kit` to the Remote Project so both mount under `/home/antigravity/ashuchan/`.
 
-## Local Verification
+## Local Verification & Test Runners
+
+See [Testing Strategy & Phase Gates](docs/testing-strategy.md) for the exact unit, integration, E2E, and phase-exit criteria required before advancing between tasks.
 
 ```text
 ruff check .
-python -B -m pytest -v
+ruff format --check .
+python -B scripts/run_tests.py --suite gate         # full lint + unit/integration/e2e + >=90% cov + raw-media scan
+python -B scripts/run_tests.py --suite unit         # Tier 1 unit suite
+python -B scripts/run_tests.py --suite integration  # Tier 2 integration suite
+python -B scripts/run_tests.py --suite e2e          # Tier 3 black-box E2E runner suite
 ```

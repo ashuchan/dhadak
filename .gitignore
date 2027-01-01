@@ -234,3 +234,13 @@ __marimo__/
 *.gguf
 *.tflite
 *.task
+.env.*
+!.env.example
+!.env.template
+*.p12
+*.keystore
+*.jks
+*.m4a
+*.aac
+*.ogg
+*.pcm

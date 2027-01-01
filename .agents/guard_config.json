@@ -3,5 +3,16 @@
   "protected_force_push_prefixes": ["feat/"],
   "forbidden_packages": [],
   "extra_secret_env_vars": [],
-  "source_path_prefixes": ["src/", "app/", "web/", "dsp/", "scripts/"]
+  "source_path_prefixes": [
+    "src/",
+    "app/",
+    "web/",
+    "dsp/",
+    "core/",
+    "cpp/",
+    "native/",
+    "ios/",
+    "android/",
+    "scripts/"
+  ]
 }
