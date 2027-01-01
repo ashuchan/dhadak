@@ -33,7 +33,7 @@ This repository automatically imports [`ashuchan/agent-kit`](https://github.com/
 ## Reusable C++20 Build Image & Presets
 
 - **Prebuilt Dev Image:** `ghcr.io/ashuchan/dhadak-cpp-dev:latest` (built from [`.devcontainer/Dockerfile`](.devcontainer/Dockerfile) via [`.github/workflows/dev-image.yml`](.github/workflows/dev-image.yml) only when the Dockerfile or workflow changes). Bundles Clang/GCC, `lld`, CMake, Ninja, `ccache`, `gcovr`, `clang-format`, `clang-tidy`, and pinned Python tooling (`ruff`, `pytest`, `pytest-cov`).
-- **Shared Presets ([`CMakePresets.json`](CMakePresets.json)):** `dev-fast` (incremental `-O1`), `ci-asan-ubsan`, `ci-tsan`, `ci-coverage` (`gcovr >=90%`), and `release-mobile`.
+- **Shared Presets ([`CMakePresets.json`](CMakePresets.json)):** `dev-fast` (incremental), `ci-asan-ubsan`, `ci-tsan`, `ci-coverage` (`gcovr >=90%` line, `>=80%` branch excl. throw/unreachable), and `release-mobile`.
 
 ## Local Verification & Test Runners
 

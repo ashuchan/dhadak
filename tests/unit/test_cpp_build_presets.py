@@ -115,11 +115,15 @@ def test_run_ci_cpp_checks_without_and_with_core(
     for flag in (
         "--exclude-throw-branches",
         "--exclude-unreachable-branches",
-        "--branches",
-        "--fail-under-line",
-        "--fail-under-branch",
     ):
         assert flag in gcovr_cmd
+    assert "--branches" not in gcovr_cmd
+    txt_idx = gcovr_cmd.index("--txt-metric")
+    assert gcovr_cmd[txt_idx + 1] == "branch"
+    line_idx = gcovr_cmd.index("--fail-under-line")
+    assert gcovr_cmd[line_idx + 1] == "90"
+    branch_idx = gcovr_cmd.index("--fail-under-branch")
+    assert gcovr_cmd[branch_idx + 1] == "80"
 
     with patch.object(
         run_ci_cpp_checks.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)
