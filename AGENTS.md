@@ -27,6 +27,7 @@ Never skip a fresh-context `reviewer` pass (always spawn a brand-new reviewer co
 ```text
 ruff check .
 ruff format --check .
+cmake --list-presets                       # dev-fast, ci-asan-ubsan, ci-tsan, ci-coverage, release-mobile
 python -B scripts/run_tests.py --suite gate
 python -B scripts/run_tests.py --suite unit
 python -B scripts/run_tests.py --suite integration

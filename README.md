@@ -30,6 +30,11 @@ This repository automatically imports [`ashuchan/agent-kit`](https://github.com/
 - **Local setup (Windows / macOS / Linux):** Keep `agent-kit` cloned as a sibling folder (`../agent-kit`) next to `dhadak` (or register it globally via `python <agent-kit>/scripts/install_local.py`).
 - **Antigravity Remote Linux Pods:** Attach both `ashuchan/dhadak` and `ashuchan/agent-kit` to the Remote Project so both mount under `/home/antigravity/ashuchan/`.
 
+## Reusable C++20 Build Image & Presets
+
+- **Prebuilt Dev Image:** `ghcr.io/ashuchan/dhadak-cpp-dev:latest` (built from [`.devcontainer/Dockerfile`](.devcontainer/Dockerfile) via [`.github/workflows/dev-image.yml`](.github/workflows/dev-image.yml) only when the Dockerfile or workflow changes). Bundles Clang/GCC, `lld`, CMake, Ninja, `ccache`, `gcovr`, `clang-format`, `clang-tidy`, and pinned Python tooling (`ruff`, `pytest`, `pytest-cov`).
+- **Shared Presets ([`CMakePresets.json`](CMakePresets.json)):** `dev-fast` (incremental `-O1`), `ci-asan-ubsan`, `ci-tsan`, `ci-coverage` (`gcovr >=90%`), and `release-mobile`.
+
 ## Local Verification & Test Runners
 
 See [Testing Strategy & Phase Gates](docs/testing-strategy.md) for the exact unit, integration, E2E, and phase-exit criteria required before advancing between tasks.
