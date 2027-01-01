@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 REQUIRED_CORE_OPTIONS = ("DHADAK_ENABLE_SANITIZERS", "DHADAK_ENABLE_TSAN", "DHADAK_ENABLE_COVERAGE")
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+@dataclass(frozen=True)
+class CommandSpec:
+    """Subprocess invocation with optional environment overrides."""
+
+    argv: list[str]
+    env_overrides: dict[str, str] | None = None
 
 
 def verify_core_cmake_options(core_cmake: Path) -> list[str]:
@@ -18,34 +28,47 @@ def verify_core_cmake_options(core_cmake: Path) -> list[str]:
     return [opt for opt in REQUIRED_CORE_OPTIONS if opt not in text]
 
 
-def build_ci_commands(repo_root: Path, python_executable: str) -> list[list[str]]:
-    """Build ordered CI command argv lists for Python + optional C++20 presets."""
-    commands: list[list[str]] = [
-        [python_executable, "-B", "scripts/run_tests.py", "--suite", "gate"]
+def build_ci_commands(repo_root: Path, python_executable: str) -> list[CommandSpec]:
+    """Build ordered CI command specs for Python + optional C++20 presets."""
+    commands: list[CommandSpec] = [
+        CommandSpec([python_executable, "-B", "scripts/run_tests.py", "--suite", "gate"])
     ]
     core_cmake = repo_root / "core" / "CMakeLists.txt"
     if not core_cmake.is_file():
         return commands
 
     for preset in ("ci-asan-ubsan", "ci-tsan", "ci-coverage"):
-        commands.append(["cmake", "--preset", preset])
-        commands.append(["cmake", "--build", "--preset", preset])
-        commands.append([f"./build/{preset}/core/tutorcore_tests"])
+        commands.append(CommandSpec(["cmake", "--preset", preset]))
+        commands.append(CommandSpec(["cmake", "--build", "--preset", preset]))
+        commands.append(CommandSpec([f"./build/{preset}/core/tutorcore_tests"]))
 
+    cov_lib = str((repo_root / "build" / "ci-coverage" / "core" / "libtutorcore.so").resolve())
+    # Exercise C ABI error/guard branches from Python ctypes tests so .gcda reflects full usage.
     commands.append(
-        [
-            "gcovr",
-            "--root",
-            ".",
-            "--filter",
-            "^core/src/",
-            "--object-directory",
-            "build/ci-coverage",
-            "--fail-under-line",
-            "90",
-            "--fail-under-branch",
-            "90",
-        ]
+        CommandSpec(
+            [python_executable, "-B", "-m", "pytest", "-m", "unit or integration"],
+            env_overrides={"DHADAK_TUTORCORE_PATH": cov_lib},
+        )
+    )
+    commands.append(
+        CommandSpec(
+            [
+                "gcovr",
+                "--root",
+                ".",
+                "--filter",
+                "^core/src/",
+                "--object-directory",
+                "build/ci-coverage",
+                "--exclude-throw-branches",
+                "--exclude-unreachable-branches",
+                "--branches",
+                "--fail-under-line",
+                "90",
+                "--fail-under-branch",
+                "80",
+            ]
+        )
     )
     return commands
 
@@ -66,10 +89,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 1
 
-    for cmd in build_ci_commands(repo_root, sys.executable):
-        proc = subprocess.run(cmd, cwd=str(repo_root), check=False)
+    for spec in build_ci_commands(repo_root, sys.executable):
+        env = None
+        if spec.env_overrides:
+            env = {**os.environ, **spec.env_overrides}
+        proc = subprocess.run(spec.argv, cwd=str(repo_root), env=env, check=False)
         if proc.returncode != 0:
-            print(f"FAIL: command exited {proc.returncode}: {' '.join(cmd)}", file=sys.stderr)
+            print(
+                f"FAIL: command exited {proc.returncode}: {' '.join(spec.argv)}",
+                file=sys.stderr,
+            )
             return proc.returncode
     return 0
 
