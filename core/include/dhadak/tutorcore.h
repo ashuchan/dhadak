@@ -457,7 +457,8 @@ typedef struct dhadak_click_cancel_stats_t {
     double estimated_reduction_db;
 } dhadak_click_cancel_stats_t;
 
-/* Fixed-size zero-pointer POD struct (64 bytes exact on LP64 and LLP64, align 8). */
+/* Fixed-size zero-pointer POD struct (72 bytes exact on LP64 and LLP64, align 8).
+ * matched_string_index is -1 on ABSTAIN and 0 on non-OK error return. */
 typedef struct dhadak_string_check_result_t {
     int32_t classification;
     int32_t abstain_reason;
@@ -468,6 +469,8 @@ typedef struct dhadak_string_check_result_t {
     double fundamental_salience;
     double upper_harmonic_ratio;
     double confidence;
+    int32_t matched_string_index;
+    int32_t reserved;
 } dhadak_string_check_result_t;
 
 DHADAK_API size_t DHADAK_CALL dhadak_dsp_expected_hop_count(

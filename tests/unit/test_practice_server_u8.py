@@ -107,19 +107,20 @@ def test_decode_pcm_f32_b64_validation() -> None:
     decoded = _decode_pcm_f32_b64(_encode_pcm(good), min_samples=100)
     assert len(decoded) == len(good)
 
-    for bad in ("", "!!!", "abc", "éééé", "A" * (MAX_AUDIO_BASE64_CHARS + 4)):
+    for bad in (123, None, "", "!!!", "abc", "éééé", "A" * (MAX_AUDIO_BASE64_CHARS + 4)):
         with pytest.raises(ValueError):
-            _decode_pcm_f32_b64(bad, min_samples=1)
+            _decode_pcm_f32_b64(bad, min_samples=1)  # type: ignore[arg-type]
     # Non-multiple of 4 bytes.
     with pytest.raises(ValueError, match="multiple of 4"):
         _decode_pcm_f32_b64(base64.b64encode(b"\x00\x01").decode("ascii"), min_samples=1)
     # Sample count below min_samples.
     with pytest.raises(ValueError, match="sample count"):
         _decode_pcm_f32_b64(base64.b64encode(b"\x00\x00\x00\x00").decode("ascii"), min_samples=10)
-    # Non-finite float32.
-    bad_nan = array("f", [float("nan")] * 16)
-    with pytest.raises(ValueError, match="non-finite"):
-        _decode_pcm_f32_b64(_encode_pcm(bad_nan), min_samples=1)
+    # Non-finite float32 (NaN, +inf, -inf).
+    for bad_val in (float("nan"), float("inf"), float("-inf")):
+        bad_arr = array("f", [bad_val] * 16)
+        with pytest.raises(ValueError, match="non-finite"):
+            _decode_pcm_f32_b64(_encode_pcm(bad_arr), min_samples=1)
 
 
 @pytest.mark.unit
@@ -228,6 +229,20 @@ def test_server_headers_csrf_static_allowlist_and_errors(tmp_path: Path) -> None
             raw_bad = b"".join(chunks)
         assert raw_bad.startswith(b"HTTP/1.1 400") and b"bad_request" in raw_bad
 
+        # HTTP/0.9 request (GET /\r\n\r\n) returns proper HTTP/1.1 400 + SECURITY_HEADERS.
+        with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+            sock.sendall(b"GET /\r\n\r\n")
+            chunks = []
+            while True:
+                part = sock.recv(4096)
+                if not part:
+                    break
+                chunks.append(part)
+            raw_09 = b"".join(chunks)
+        assert raw_09.startswith(b"HTTP/1.1 400")
+        assert b"content-security-policy:" in raw_09.lower()
+        assert b"bad_request" in raw_09
+
         # Valid same-origin + charset=utf-8 accepted.
         code, _, data = _raw_request(
             "127.0.0.1",
@@ -293,6 +308,15 @@ def test_server_headers_csrf_static_allowlist_and_errors(tmp_path: Path) -> None
         )
         assert code == 400
         _assert_security_headers(hdrs)
+        code, hdrs, body = _raw_request(
+            "127.0.0.1",
+            port,
+            "POST",
+            "/api/profile",
+            headers={"Content-Type": "application/json", "Content-Length": "9" * 5000},
+        )
+        assert code == 400 and json.loads(body) == {"error": "invalid_content_length"}
+        _assert_security_headers(hdrs)
         code, hdrs, _ = _raw_request(
             "127.0.0.1",
             port,
@@ -341,15 +365,18 @@ def test_server_headers_csrf_static_allowlist_and_errors(tmp_path: Path) -> None
         assert code == 400
 
         # Bounded concurrency semaphore returns 503 with full security headers when saturated.
-        acquired = [server._req_sem.acquire(blocking=True, timeout=2.0) for _ in range(16)]
-        assert all(acquired)
+        acquired: list[bool] = []
         try:
+            for _ in range(16):
+                acquired.append(server._req_sem.acquire(blocking=True, timeout=2.0))
+            assert all(acquired)
             code, hdrs, body = _raw_request("127.0.0.1", port, "GET", "/api/state")
             assert code == 503 and b"server_overloaded" in body
             _assert_security_headers(hdrs)
         finally:
-            for _ in acquired:
-                server._req_sem.release()
+            for ok in acquired:
+                if ok:
+                    server._req_sem.release()
 
         # Audio routes validation (wrong sample_rate_hz -> 400, missing fields -> 400).
         pluck_b64 = _encode_pcm(generate_string_pluck(82.41, 0.2))
@@ -393,8 +420,9 @@ def test_server_headers_csrf_static_allowlist_and_errors(tmp_path: Path) -> None
         )
         assert code == 400
 
-        # Exercise /api/tune, /api/check-string (None -> -1), /api/score-bar,
-        # /api/drill/simplify, /api/drill/next, /api/session/stop, /api/session/revoke.
+        # Exercise /api/tune, /api/check-string (None -> -1),
+        # /api/drill/simplify, /api/drill/next, /api/session/stop, /api/session/revoke
+        # (/api/score-bar is exercised in the IPv6 20 s boundary test below).
         code, _, _ = _raw_request(
             "127.0.0.1",
             port,
@@ -521,10 +549,10 @@ def test_server_ipv6_loopback_and_16s_audio_payload(tmp_path: Path) -> None:
         )
         assert code == 200
 
-        # B4: 16 s (768,000 float32 samples, ~4.1 MB base64) scores cleanly over HTTP.
-        pcm_16s = array("f", [0.0]) * (16 * NATIVE_SAMPLE_RATE_HZ)
+        # B4: full 20 s MAX_AUDIO_SAMPLES (960,000 float32 samples, ~5.12 MB base64) boundary.
+        pcm_20s = array("f", [0.0]) * (20 * NATIVE_SAMPLE_RATE_HZ)
         payload = json.dumps(
-            {"pcm_f32_b64": _encode_pcm(pcm_16s), "sample_rate_hz": NATIVE_SAMPLE_RATE_HZ}
+            {"pcm_f32_b64": _encode_pcm(pcm_20s), "sample_rate_hz": NATIVE_SAMPLE_RATE_HZ}
         ).encode("utf-8")
         code, _, data = _raw_request(
             "::1",

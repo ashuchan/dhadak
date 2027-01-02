@@ -1393,7 +1393,7 @@ static_assert(offsetof(dhadak_click_cancel_stats_t, filter_applied) == 4U);
 static_assert(offsetof(dhadak_click_cancel_stats_t, estimated_delay_ms) == 8U);
 static_assert(offsetof(dhadak_click_cancel_stats_t, estimated_reduction_db) == 16U);
 
-static_assert(sizeof(dhadak_string_check_result_t) == 64U, "string check result must be 64 bytes");
+static_assert(sizeof(dhadak_string_check_result_t) == 72U, "string check result must be 72 bytes");
 static_assert(offsetof(dhadak_string_check_result_t, classification) == 0U);
 static_assert(offsetof(dhadak_string_check_result_t, abstain_reason) == 4U);
 static_assert(offsetof(dhadak_string_check_result_t, expected_tau_ms) == 8U);
@@ -1403,6 +1403,8 @@ static_assert(offsetof(dhadak_string_check_result_t, rattle_ratio_2_6khz) == 32U
 static_assert(offsetof(dhadak_string_check_result_t, fundamental_salience) == 40U);
 static_assert(offsetof(dhadak_string_check_result_t, upper_harmonic_ratio) == 48U);
 static_assert(offsetof(dhadak_string_check_result_t, confidence) == 56U);
+static_assert(offsetof(dhadak_string_check_result_t, matched_string_index) == 64U);
+static_assert(offsetof(dhadak_string_check_result_t, reserved) == 68U);
 
 double u3_next_uniform(uint32_t& state) {
     state = state * 1664525U + 1013904223U;
@@ -2271,11 +2273,13 @@ void test_dsp_string_check() {
     // Auto-match (-1) recovers missing-fundamental E2 and non-coincident B3 buzz.
     CHECK(dhadak_dsp_check_string(miss_e2.data(), miss_e2.size(), 48000U, &guitar, -1, &res) == DHADAK_STATUS_OK);
     CHECK(res.classification == DHADAK_ARTICULATION_CLEAN && res.expected_tau_ms == guitar.decay_tau_ms[0]);
+    CHECK(res.matched_string_index == 0);
     const auto b3_buzz = u3_make_buzz_pluck(midi_freq_ref(59), kLen, 2850.0, 200U);
     CHECK(dhadak_dsp_check_string(b3_buzz.data(), b3_buzz.size(), 48000U, &guitar, 4, &res) == DHADAK_STATUS_OK);
-    CHECK(res.classification == DHADAK_ARTICULATION_BUZZ);
+    CHECK(res.classification == DHADAK_ARTICULATION_BUZZ && res.matched_string_index == 4);
     CHECK(dhadak_dsp_check_string(b3_buzz.data(), b3_buzz.size(), 48000U, &guitar, -1, &res) == DHADAK_STATUS_OK);
     CHECK(res.classification == DHADAK_ARTICULATION_BUZZ && res.expected_tau_ms == guitar.decay_tau_ms[4]);
+    CHECK(res.matched_string_index == 4);
     const auto uke_buzz = u3_make_buzz_pluck(midi_freq_ref(67), kLen, 2730.0, 300U);
     CHECK(dhadak_dsp_check_string(uke_buzz.data(), uke_buzz.size(), 48000U, &uke, 0U, &res) == DHADAK_STATUS_OK);
     CHECK(res.classification == DHADAK_ARTICULATION_BUZZ);

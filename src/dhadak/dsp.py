@@ -141,7 +141,7 @@ class _CClickCancelStats(ctypes.Structure):
 
 
 class _CStringCheckResult(ctypes.Structure):
-    """Exact ctypes mirror of dhadak_string_check_result_t (64 bytes)."""
+    """Exact ctypes mirror of dhadak_string_check_result_t (72 bytes)."""
 
     _fields_ = [
         ("classification", ctypes.c_int32),
@@ -153,6 +153,8 @@ class _CStringCheckResult(ctypes.Structure):
         ("fundamental_salience", ctypes.c_double),
         ("upper_harmonic_ratio", ctypes.c_double),
         ("confidence", ctypes.c_double),
+        ("matched_string_index", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
     ]
 
 
@@ -231,6 +233,7 @@ class StringCheckResult:
     fundamental_salience: float
     upper_harmonic_ratio: float
     confidence: float
+    matched_string_index: int = -1
 
 
 _BOUND_DSP_LIBS: weakref.WeakSet[Any] = weakref.WeakSet()
@@ -611,6 +614,7 @@ def check_string(
         fundamental_salience=float(c_res.fundamental_salience),
         upper_harmonic_ratio=float(c_res.upper_harmonic_ratio),
         confidence=float(c_res.confidence),
+        matched_string_index=int(c_res.matched_string_index),
     )
 
 
