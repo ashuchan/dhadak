@@ -331,6 +331,215 @@ DHADAK_API dhadak_status_t DHADAK_CALL dhadak_tuner_evaluate(
 
 DHADAK_API const char* DHADAK_CALL dhadak_tuner_status_message(int32_t status);
 
+/* -------------------------------------------------------------------------
+ * U3: Streaming DSP Feature Extractor, Health Gate & String Check
+ *
+ * Execution & Thread-Safety Contract:
+ * - ALL dhadak_dsp_* entry points run strictly on Thread 2 (non-RT streaming
+ *   DSP, 20-50 ms hop at 48 kHz only). NEVER call from Thread 1 real-time
+ *   audio callbacks (ADR-0001 Section 3).
+ * - Stateless buffer-in / POD-out, strictly volatile RAM (zero disk I/O,
+ *   zero network calls, zero third-party SDKs), thread-safe for read-only
+ *   inputs. May allocate temporary heap scratch buffers freed before return.
+ *
+ * Error, Aliasing & Capacity Preconditions:
+ * - Caller guarantees out_hops/out_onset_ms capacity >= max_hops/max_onsets.
+ * - On ANY non-OK return from extract_features / detect_onsets, *out_*_count
+ *   is set to 0 (when non-NULL) and out_*[0..max-1] is zeroed (when non-NULL
+ *   and max > 0). max_hops == 0 / max_onsets == 0 still reject NULL pointers
+ *   with DHADAK_STATUS_INVALID_ARG.
+ * - dhadak_dsp_cancel_clicks targets percussive/metronome click bleed (not
+ *   harmonic backing tracks sharing chord tones) and assumes bar-sized buffers
+ *   (dense continuous references > 35% active exit early as passthrough).
+ *   out_samples == mic_samples
+ *   is allowed (in-place safe: FIR solved before writing). mic_samples ==
+ *   ref_samples is allowed (both read-only). Partial non-identical overlap
+ *   with mic_samples and ANY overlap with ref_samples (including
+ *   out_samples == mic_samples == ref_samples) return INVALID_ARG, zeroing
+ *   out_stats (if non-NULL) while skipping out_samples zeroing. On internal
+ *   error (INTERNAL_ERROR), out_stats is zeroed and out_samples is left
+ *   untouched (aliasing-safe).
+ * - dhadak_dsp_evaluate_slot_health sets hop_count == 0, rms_dbfs == 0.0, and
+ *   slot_abstain_reason == SLOT_LOW_CONFIDENCE when no hops fall in the slot;
+ *   callers must gate on slot_abstain_reason / hop_count > 0.
+ * - dhadak_dsp_check_string accepts target_string_index = -1 (auto-match) or
+ *   0..string_count-1; preserves expected_tau_ms when string is specified and
+ *   zeroes all measured fields and confidence on OK with classification == ABSTAIN.
+ *   Tuner DETUNED (>20 cents) maps to classification == ABSTAIN with
+ *   abstain_reason == DHADAK_ABSTAIN_LOW_CONFIDENCE.
+ * ------------------------------------------------------------------------- */
+
+#define DHADAK_DSP_WINDOW_SIZE 2048U
+#define DHADAK_DSP_MIN_HOP_MS 20U
+#define DHADAK_DSP_DEFAULT_HOP_MS 20U
+#define DHADAK_DSP_MAX_HOP_MS 50U
+#define DHADAK_DSP_CHROMA_BINS 12U
+#define DHADAK_DSP_STRING_CHECK_MIN_SAMPLES 6000U
+#define DHADAK_DSP_CLICK_FILTER_TAPS 48U
+
+typedef enum dhadak_abstain_reason_t {
+    DHADAK_ABSTAIN_NONE = 0,
+    DHADAK_ABSTAIN_SILENT = 1,
+    DHADAK_ABSTAIN_CLIPPING = 2,
+    DHADAK_ABSTAIN_LOW_SNR = 3,
+    DHADAK_ABSTAIN_HIGH_REVERB = 4,
+    DHADAK_ABSTAIN_DETUNED = 5,
+    DHADAK_ABSTAIN_WRONG_INSTRUMENT = 6,
+    DHADAK_ABSTAIN_AMP_COMPRESSED = 7,
+    DHADAK_ABSTAIN_BT_HFP_DEGRADED = 8,
+    DHADAK_ABSTAIN_LOW_CONFIDENCE = 9
+} dhadak_abstain_reason_t;
+
+typedef enum dhadak_slot_abstain_reason_t {
+    DHADAK_SLOT_ABSTAIN_NONE = 0,
+    DHADAK_SLOT_ABSTAIN_SPEECH_BLEED = 1,
+    DHADAK_SLOT_ABSTAIN_TRANSIENT_NOISE = 2,
+    DHADAK_SLOT_ABSTAIN_LOW_CONFIDENCE = 3
+} dhadak_slot_abstain_reason_t;
+
+typedef enum dhadak_articulation_t {
+    DHADAK_ARTICULATION_CLEAN = 0,
+    DHADAK_ARTICULATION_BUZZ = 1,
+    DHADAK_ARTICULATION_DEAD = 2,
+    DHADAK_ARTICULATION_ABSTAIN = 3
+} dhadak_articulation_t;
+
+/* Fixed-size zero-pointer POD struct (200 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_hop_features_t {
+    uint64_t frame_index;
+    double timestamp_ms;
+    double rms_energy;
+    double rms_dbfs;
+    double peak_abs;
+    double onset_strength;
+    double spectral_flux;
+    double spectral_centroid_hz;
+    double spectral_tilt_db_oct;
+    double harmonic_chroma[DHADAK_DSP_CHROMA_BINS];
+    double decay_tau_ms_proxy;
+    double rattle_energy_2_6khz;
+    double snr_db_estimate;
+    int32_t is_clipped;
+    int32_t is_onset;
+} dhadak_hop_features_t;
+
+/* Fixed-size zero-pointer POD struct (56 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_bar_health_t {
+    int32_t abstain_reason;
+    int32_t clipping_flag;
+    double snr_db;
+    double rms_dbfs;
+    double peak_abs;
+    double rt60_proxy_ms;
+    double tuning_offset_cents_max;
+    double confidence;
+} dhadak_bar_health_t;
+
+/* Fixed-size zero-pointer POD struct (72 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_slot_health_t {
+    int32_t slot_abstain_reason;
+    uint32_t hop_count;
+    double slot_start_ms;
+    double slot_end_ms;
+    double rms_dbfs;
+    double snr_db;
+    double spectral_flatness;
+    double speech_band_ratio;
+    double chroma_stability;
+    double confidence;
+} dhadak_slot_health_t;
+
+/* Fixed-size zero-pointer POD struct (24 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_click_cancel_stats_t {
+    int32_t ref_energy_active;
+    int32_t filter_applied;
+    double estimated_delay_ms;
+    double estimated_reduction_db;
+} dhadak_click_cancel_stats_t;
+
+/* Fixed-size zero-pointer POD struct (64 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_string_check_result_t {
+    int32_t classification;
+    int32_t abstain_reason;
+    double expected_tau_ms;
+    double measured_tau_ms;
+    double decay_ratio;
+    double rattle_ratio_2_6khz;
+    double fundamental_salience;
+    double upper_harmonic_ratio;
+    double confidence;
+} dhadak_string_check_result_t;
+
+DHADAK_API size_t DHADAK_CALL dhadak_dsp_expected_hop_count(
+    size_t sample_count,
+    uint32_t hop_ms
+);
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_extract_features(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    dhadak_hop_features_t* out_hops,
+    size_t max_hops,
+    size_t* out_hop_count
+);
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_detect_onsets(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    double* out_onset_ms,
+    size_t max_onsets,
+    size_t* out_onset_count
+);
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_evaluate_bar_health(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    double tuning_offset_cents_max,
+    dhadak_bar_health_t* out_result
+);
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_evaluate_slot_health(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    double slot_start_ms,
+    double slot_end_ms,
+    dhadak_slot_health_t* out_result
+);
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_cancel_clicks(
+    const float* mic_samples,
+    size_t mic_count,
+    const float* ref_samples,
+    size_t ref_count,
+    uint32_t sample_rate_hz,
+    int32_t delay_samples,
+    float* out_samples,
+    dhadak_click_cancel_stats_t* out_stats
+);
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_check_string(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    const dhadak_instrument_profile_t* profile,
+    int32_t target_string_index,
+    dhadak_string_check_result_t* out_result
+);
+
+DHADAK_API const char* DHADAK_CALL dhadak_abstain_reason_message(int32_t reason);
+
+DHADAK_API const char* DHADAK_CALL dhadak_slot_abstain_reason_message(int32_t reason);
+
+DHADAK_API const char* DHADAK_CALL dhadak_articulation_message(int32_t articulation);
+
 #ifdef __cplusplus
 }
 #endif
