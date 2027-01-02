@@ -552,6 +552,7 @@ def generate_chord_strum(
     duration_s: float = 1.0,
     pluck_dur_s: float = 0.7,
     spread_s: float = 0.008,
+    fade_out_s: float = 0.0,
     gain: float = 1.0,
     string_modes: Sequence[str] | None = None,
     stray_open_strings: Sequence[int] = (),
@@ -582,6 +583,9 @@ def generate_chord_strum(
     spread = _require_finite_number(spread_s, "spread_s")
     if spread < 0.0:
         raise ValueError(f"spread_s must be >= 0, got {spread}")
+    fade_out = _require_finite_number(fade_out_s, "fade_out_s")
+    if fade_out < 0.0:
+        raise ValueError(f"fade_out_s must be >= 0, got {fade_out}")
     resolved_gain = _require_positive_finite(gain, "gain")
     weights = _chord_harmonic_weights(harmonic_weights, rolloff_db_oct)
 
@@ -610,6 +614,7 @@ def generate_chord_strum(
 
     nyquist = sample_rate * 0.5
     attack_len = max(1, int(0.004 * sample_rate))
+    fade_len = int(round(fade_out * sample_rate)) if fade_out > 0.0 else 0
     per_string_gain = (0.85 * resolved_gain) / max(1, len(active_entries))
     for order_idx, (s_idx, freq, mode) in enumerate(active_entries):
         if mode not in ("clean", "buzz", "dead"):
@@ -621,7 +626,8 @@ def generate_chord_strum(
         for i in range(p_len):
             t = i / sample_rate
             attack = min(1.0, i / attack_len)
-            env = attack * math.exp(-decay_rate * t)
+            fade = min(1.0, (p_len - 1 - i) / max(1, fade_len)) if fade_len > 0 else 1.0
+            env = attack * fade * math.exp(-decay_rate * t)
             val = 0.0
             for h_idx, w in enumerate(weights, start=1):
                 hf = freq * h_idx
