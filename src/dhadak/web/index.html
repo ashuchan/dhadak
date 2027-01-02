@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Dhadak Guitar Practice</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <header class="top-bar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true">♪</span>
+        <div>
+          <h1 id="drill-title">Dhadak Practice</h1>
+          <p id="privacy-note" class="subtle">Live sound stays in memory only. Nothing is saved or sent out.</p>
+        </div>
+      </div>
+      <div class="mic-controls">
+        <button id="mic-toggle" type="button" class="btn btn-primary" aria-pressed="false">Start Mic</button>
+        <span id="mic-status" class="status-pill" data-state="stopped" role="status" aria-live="polite">Listen-only mode</span>
+      </div>
+    </header>
+
+    <p id="mic-banner" class="banner" hidden role="status" aria-live="polite">
+      Mic is off. Visual practice mode stays open so you can still watch the beat and chord shape.
+    </p>
+    <p id="ui-notice" class="banner notice-banner" hidden role="status" aria-live="polite"></p>
+
+    <main class="main-grid" aria-label="Dhadak Guitar Practice">
+
+    <section class="card tuner-card" aria-label="Tuner">
+      <div class="tuner-main">
+        <span id="tuner-icon" class="state-icon" aria-hidden="true">○</span>
+        <div>
+          <strong id="tuner-label" aria-live="polite">Pluck one string to tune</strong>
+          <span id="tuner-string" class="subtle">Ready</span>
+        </div>
+      </div>
+      <svg id="tuner-meter" class="tuner-meter" viewBox="0 0 220 28" role="img" aria-label="Tuning needle">
+        <rect x="6" y="10" width="208" height="8" rx="4" class="meter-track"></rect>
+        <rect x="96" y="6" width="28" height="16" rx="4" class="meter-center-zone"></rect>
+        <circle id="tuner-needle" cx="110" cy="14" r="7" class="meter-needle"></circle>
+      </svg>
+      <div class="controls-row">
+        <label class="ctrl-label" for="profile-select">Strings
+          <select id="profile-select">
+            <option value="guitar_steel_standard">Steel</option>
+            <option value="guitar_classical_nylon">Nylon</option>
+          </select>
+        </label>
+        <label class="ctrl-label" for="capo-select">Capo
+          <select id="capo-select">
+            <option value="0">0</option>
+            <option value="1">1</option>
+            <option value="2">2</option>
+            <option value="3">3</option>
+            <option value="4">4</option>
+            <option value="5">5</option>
+            <option value="6">6</option>
+            <option value="7">7</option>
+          </select>
+        </label>
+        <button id="handedness-toggle" type="button" class="btn btn-secondary" aria-pressed="false">Left-handed mirror</button>
+        <button id="tune-btn" type="button" class="btn btn-secondary">Tune String</button>
+      </div>
+    </section>
+
+    <section class="grid-two">
+      <div class="card" aria-label="Beat Pulse">
+        <div class="card-head">
+          <h2>Beat Pulse</h2>
+          <span id="speed-label" class="pill">Pace: 60</span>
+        </div>
+        <div id="beat-strip" class="beat-strip" role="list" aria-label="Beats in this bar"></div>
+        <div class="controls-row">
+          <button id="score-bar-btn" type="button" class="btn btn-primary">Check Bar</button>
+          <span id="bar-counter" class="subtle">Bar 1</span>
+        </div>
+      </div>
+
+      <div class="card" aria-label="Chord Shape">
+        <div class="card-head">
+          <h2 id="chord-title">Chord</h2>
+          <span id="capo-badge" class="pill" hidden>Capo 0</span>
+        </div>
+        <div class="chord-wrap">
+          <div id="chord-list" class="chord-list" role="list" aria-label="Chords in this drill">
+            <svg id="chord-svg" class="chord-svg" viewBox="0 0 184 180" role="img" aria-label="Chord finger diagram"></svg>
+          </div>
+          <p id="chord-caption" class="subtle">X means skip, O means open, numbers show fingers.</p>
+        </div>
+      </div>
+    </section>
+
+    <section class="card" aria-label="Strum Hits">
+      <div class="card-head">
+        <h2>Strum Strip</h2>
+        <span class="subtle">Each shape matches one strum</span>
+      </div>
+      <div id="hit-strip" class="hit-strip" role="list" aria-label="Strum hit verdicts"></div>
+    </section>
+
+    <section class="card coach-card" aria-label="Practice Tip">
+      <div class="card-head">
+        <h2>One Helpful Tip</h2>
+        <span id="ai-badge" class="pill ai-badge" hidden>AI Practice Helper</span>
+      </div>
+      <p id="coach-text" class="coach-text" role="status" aria-live="polite">Ready to strum? Tap Start Mic when you feel set.</p>
+      <div class="controls-row">
+        <button id="simplify-btn" type="button" class="btn btn-secondary">Make It Easier</button>
+        <button id="next-drill-btn" type="button" class="btn btn-secondary">Next Drill</button>
+      </div>
+    </section>
+
+    <section id="string-check-card" class="card" aria-label="String Check">
+      <div class="card-head">
+        <h2>String Check</h2>
+        <span id="string-check-prompt" class="subtle">Pluck any string to check its ring.</span>
+      </div>
+      <div id="string-check-grid" class="string-grid" role="list" aria-label="Individual string checks"></div>
+    </section>
+
+    <footer class="card feedback-bar" aria-label="Feedback">
+      <div>
+        <button id="feedback-btn" type="button" class="btn btn-secondary" disabled>I played it right!</button>
+        <span id="feedback-remaining" class="subtle">5 of 5 left</span>
+      </div>
+      <p id="feedback-note" class="subtle">Saves tiny song labels only on this device. Zero audio or names.</p>
+    </footer>
+    </main>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>
