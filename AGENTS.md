@@ -21,10 +21,13 @@ Never skip a fresh-context `reviewer` pass (always spawn a brand-new reviewer co
   - v1.1 Addendum (opt-in 5-Second Wrist Check Burst): `v1.1 Pass 2 APPROVED` (0 Blockers, 0 Majors, 10 tracked implementation Minors).
 - **Testing Strategy & Phase Gates:** [docs/testing-strategy.md](docs/testing-strategy.md) (4-tier unit/integration/E2E/soak plan, per-task gates for `#1`–`#8`, and phase-promotion criteria).
 - **GitHub Milestone:** `Fast-Track Stage 1` (Units U1–U8 + Stage 1 Integration/E2E Gate, 1–2 week guitar listening & coaching prototype).
+- **Stage 1 Stack Decision (Option C — Hybrid):** C++20 `libtutorcore` shared library under `core/` behind a strict `extern "C"` `noexcept` opaque-handle ABI (`core/include/dhadak/tutorcore.h`) + thin typed Python `ctypes` facade under `src/dhadak/` for Units U1–U4; Python 3.11+ + lightweight local web UI for Units U5–U8.
 
 ## Development Commands
 
 ```text
+python -B scripts/build_core.py
+python -B scripts/build_core.py --build-dir build/core-sanitizers --sanitizers
 ruff check .
 ruff format --check .
 cmake --list-presets                       # dev-fast, ci-asan-ubsan, ci-tsan, ci-coverage, release-mobile

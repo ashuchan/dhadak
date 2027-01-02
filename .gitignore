@@ -244,4 +244,11 @@ __marimo__/
 *.aac
 *.ogg
 *.pcm
+# Native C++20 core build artifacts
+*.dll
+*.dylib
+*.exe
+*.lib
+*.a
+*.pdb
 .ccache/
