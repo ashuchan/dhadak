@@ -157,24 +157,6 @@ constexpr std::array<dhadak_instrument_profile_t, 5U> kSeedProfiles = {{
     ),
 }};
 
-// Precondition: s is non-null. Checks [0, max_content_len] inclusive so caller buffers must hold max_content_len + 1 bytes.
-bool bounded_cstr_len(const char* s, size_t max_content_len, size_t& out_len) noexcept {
-    for (size_t i = 0U; i <= max_content_len; ++i) {
-        if (s[i] == '\0') {
-            out_len = i;
-            return true;
-        }
-    }
-    return false;
-}
-
-bool is_profile_id_char(char ch) noexcept {
-    const auto uc = static_cast<unsigned char>(ch);
-    const bool is_alpha = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z');
-    const bool is_digit = uc >= '0' && uc <= '9';
-    return is_alpha || is_digit || uc == '_' || uc == '.' || uc == '-';
-}
-
 bool in_enum_range(int32_t raw, int32_t lo, int32_t hi) noexcept {
     return raw >= lo && raw <= hi;
 }
@@ -237,6 +219,23 @@ bool validate_tunings_and_acoustics(const dhadak_instrument_profile_t& p) noexce
 }
 
 }  // namespace
+
+bool bounded_cstr_len(const char* s, size_t max_content_len, size_t& out_len) noexcept {
+    for (size_t i = 0U; i <= max_content_len; ++i) {
+        if (s[i] == '\0') {
+            out_len = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_profile_id_char(char ch) noexcept {
+    const auto uc = static_cast<unsigned char>(ch);
+    const bool is_alpha = (uc >= 'A' && uc <= 'Z') || (uc >= 'a' && uc <= 'z');
+    const bool is_digit = uc >= '0' && uc <= '9';
+    return is_alpha || is_digit || uc == '_' || uc == '.' || uc == '-';
+}
 
 dhadak_status_t validate_instrument_profile(const dhadak_instrument_profile_t* profile) noexcept {
     if (profile == nullptr) {

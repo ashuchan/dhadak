@@ -128,11 +128,51 @@ void compute_reverb_metrics(
     const double p10 = pct_idx_inplace(vb2_sel, 0.1);
     out_v_d2_act = p90 / std::max(1e-9, p10);
 
+    constexpr double kFluxBreakMin = 0.15;
+    constexpr double kFluxBreakMaxFrac = 0.42;
+    constexpr double kFluxBreakMinGapMs = 75.0;
+    double max_flux = 0.0;
+    for (const auto& hop : hops) {
+        max_flux = std::max(max_flux, hop.spectral_flux);
+    }
+    const double flux_break_thr = std::max(kFluxBreakMin, kFluxBreakMaxFrac * max_flux);
+
     std::vector<size_t> onsets;
     for (size_t t = 0U; t < n_hops; ++t) {
         if (hops[t].is_onset != 0) {
             onsets.push_back(t);
         }
+    }
+    // Split dense re-attack bars (e.g., 120 BPM 16ths) whose rapid attacks can evade
+    // U3's adaptive is_onset threshold, so decay/tail-flux windows do not span new strums.
+    std::vector<size_t> extra_breaks;
+    for (size_t t = 1U; t < n_hops; ++t) {
+        const double f = hops[t].spectral_flux;
+        const bool is_local_peak =
+            (f >= flux_break_thr) && (f >= hops[t - 1U].spectral_flux) &&
+            (t + 1U >= n_hops || f >= hops[t + 1U].spectral_flux);
+        if (!is_local_peak) {
+            continue;
+        }
+        const double ts = hops[t].timestamp_ms;
+        bool too_close = false;
+        for (const size_t existing : onsets) {
+            if (std::fabs(ts - hops[existing].timestamp_ms) < kFluxBreakMinGapMs) {
+                too_close = true;
+                break;
+            }
+        }
+        if (!too_close && !extra_breaks.empty() &&
+            (ts - hops[extra_breaks.back()].timestamp_ms) < kFluxBreakMinGapMs) {
+            too_close = true;
+        }
+        if (!too_close) {
+            extra_breaks.push_back(t);
+        }
+    }
+    if (!extra_breaks.empty()) {
+        onsets.insert(onsets.end(), extra_breaks.begin(), extra_breaks.end());
+        std::sort(onsets.begin(), onsets.end());
     }
     if (onsets.empty()) {
         size_t best_t = 0U;
@@ -268,11 +308,20 @@ void compute_reverb_metrics(
 
 }  // namespace
 
-dhadak_status_t evaluate_bar_health(
-    const float* samples,
-    size_t count,
-    uint32_t sample_rate_hz,
-    uint32_t hop_ms,
+dhadak_abstain_reason_t classify_bar_slice_abstain(const BarSliceStats& stats) noexcept {
+    if (stats.rms_dbfs < kMinActiveRmsDbfs || stats.peak_abs < kSilentPeakAbs) {
+        return DHADAK_ABSTAIN_SILENT;
+    }
+    if (stats.clipped) {
+        return DHADAK_ABSTAIN_CLIPPING;
+    }
+    return DHADAK_ABSTAIN_NONE;
+}
+
+dhadak_status_t evaluate_bar_health_from_features(
+    const BarSliceStats& stats,
+    const std::vector<dhadak_hop_features_t>& hops,
+    const std::vector<InternalHopAux>& aux,
     double tuning_offset_cents_max,
     dhadak_bar_health_t* out_result
 ) {
@@ -283,42 +332,15 @@ dhadak_status_t evaluate_bar_health(
     if (!std::isfinite(tuning_offset_cents_max) || tuning_offset_cents_max < 0.0) {
         return DHADAK_STATUS_INVALID_ARG;
     }
-    if (!is_valid_hop_ms(hop_ms)) {
-        return DHADAK_STATUS_INVALID_ARG;
-    }
-    const dhadak_status_t v_status =
-        validate_audio_buffer(samples, count, sample_rate_hz, kWindowSize);
-    if (v_status != DHADAK_STATUS_OK) {
-        return v_status;
-    }
-
-    double full_rms = 0.0;
-    double full_dbfs = 0.0;
-    double full_peak = 0.0;
-    bool full_clip = false;
-    compute_slice_stats(samples, 0U, count, full_rms, full_dbfs, full_peak, full_clip);
-
-    out_result->rms_dbfs = full_dbfs;
-    out_result->peak_abs = full_peak;
-    out_result->clipping_flag = full_clip ? 1 : 0;
+    out_result->rms_dbfs = stats.rms_dbfs;
+    out_result->peak_abs = stats.peak_abs;
+    out_result->clipping_flag = stats.clipped ? 1 : 0;
     out_result->tuning_offset_cents_max = tuning_offset_cents_max;
 
-    if (full_dbfs < kMinActiveRmsDbfs || full_peak < kSilentPeakAbs) {
-        out_result->abstain_reason = DHADAK_ABSTAIN_SILENT;
+    const dhadak_abstain_reason_t slice_abstain = classify_bar_slice_abstain(stats);
+    if (slice_abstain != DHADAK_ABSTAIN_NONE) {
+        out_result->abstain_reason = slice_abstain;
         return DHADAK_STATUS_OK;
-    }
-    if (full_clip) {
-        out_result->abstain_reason = DHADAK_ABSTAIN_CLIPPING;
-        return DHADAK_STATUS_OK;
-    }
-
-    std::vector<dhadak_hop_features_t> hops;
-    std::vector<InternalHopAux> aux;
-    const dhadak_status_t f_status =
-        extract_hop_features_internal(samples, count, sample_rate_hz, hop_ms, hops, &aux);
-    if (f_status != DHADAK_STATUS_OK) {
-        *out_result = dhadak_bar_health_t{};
-        return f_status;
     }
 
     std::vector<double> rms_vals;
@@ -393,21 +415,19 @@ dhadak_status_t evaluate_bar_health(
     return DHADAK_STATUS_OK;
 }
 
-dhadak_status_t evaluate_slot_health(
+dhadak_status_t evaluate_bar_health(
     const float* samples,
     size_t count,
     uint32_t sample_rate_hz,
     uint32_t hop_ms,
-    double slot_start_ms,
-    double slot_end_ms,
-    dhadak_slot_health_t* out_result
+    double tuning_offset_cents_max,
+    dhadak_bar_health_t* out_result
 ) {
     if (out_result == nullptr) {
         return DHADAK_STATUS_INVALID_ARG;
     }
-    *out_result = dhadak_slot_health_t{};
-    if (!std::isfinite(slot_start_ms) || !std::isfinite(slot_end_ms) ||
-        slot_start_ms < 0.0 || slot_end_ms <= slot_start_ms) {
+    *out_result = dhadak_bar_health_t{};
+    if (!std::isfinite(tuning_offset_cents_max) || tuning_offset_cents_max < 0.0) {
         return DHADAK_STATUS_INVALID_ARG;
     }
     if (!is_valid_hop_ms(hop_ms)) {
@@ -419,13 +439,47 @@ dhadak_status_t evaluate_slot_health(
         return v_status;
     }
 
+    double full_rms = 0.0;
+    BarSliceStats stats{};
+    compute_slice_stats(
+        samples, 0U, count, full_rms, stats.rms_dbfs, stats.peak_abs, stats.clipped
+    );
+
+    const dhadak_abstain_reason_t slice_abstain = classify_bar_slice_abstain(stats);
+    if (slice_abstain != DHADAK_ABSTAIN_NONE) {
+        out_result->rms_dbfs = stats.rms_dbfs;
+        out_result->peak_abs = stats.peak_abs;
+        out_result->clipping_flag = stats.clipped ? 1 : 0;
+        out_result->tuning_offset_cents_max = tuning_offset_cents_max;
+        out_result->abstain_reason = slice_abstain;
+        return DHADAK_STATUS_OK;
+    }
+
     std::vector<dhadak_hop_features_t> hops;
     std::vector<InternalHopAux> aux;
     const dhadak_status_t f_status =
         extract_hop_features_internal(samples, count, sample_rate_hz, hop_ms, hops, &aux);
     if (f_status != DHADAK_STATUS_OK) {
-        *out_result = dhadak_slot_health_t{};
+        *out_result = dhadak_bar_health_t{};
         return f_status;
+    }
+    return evaluate_bar_health_from_features(stats, hops, aux, tuning_offset_cents_max, out_result);
+}
+
+dhadak_status_t evaluate_slot_health_from_features(
+    const std::vector<dhadak_hop_features_t>& hops,
+    const std::vector<InternalHopAux>& aux,
+    double slot_start_ms,
+    double slot_end_ms,
+    dhadak_slot_health_t* out_result
+) {
+    if (out_result == nullptr) {
+        return DHADAK_STATUS_INVALID_ARG;
+    }
+    *out_result = dhadak_slot_health_t{};
+    if (!std::isfinite(slot_start_ms) || !std::isfinite(slot_end_ms) ||
+        slot_start_ms < 0.0 || slot_end_ms <= slot_start_ms) {
+        return DHADAK_STATUS_INVALID_ARG;
     }
 
     out_result->slot_start_ms = slot_start_ms;
@@ -555,6 +609,43 @@ dhadak_status_t evaluate_slot_health(
     out_result->slot_abstain_reason = DHADAK_SLOT_ABSTAIN_NONE;
     out_result->confidence = std::clamp(0.6 * snr_factor + 0.4 * flat_factor, 0.0, 1.0);
     return DHADAK_STATUS_OK;
+}
+
+dhadak_status_t evaluate_slot_health(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    double slot_start_ms,
+    double slot_end_ms,
+    dhadak_slot_health_t* out_result
+) {
+    if (out_result == nullptr) {
+        return DHADAK_STATUS_INVALID_ARG;
+    }
+    *out_result = dhadak_slot_health_t{};
+    if (!std::isfinite(slot_start_ms) || !std::isfinite(slot_end_ms) ||
+        slot_start_ms < 0.0 || slot_end_ms <= slot_start_ms) {
+        return DHADAK_STATUS_INVALID_ARG;
+    }
+    if (!is_valid_hop_ms(hop_ms)) {
+        return DHADAK_STATUS_INVALID_ARG;
+    }
+    const dhadak_status_t v_status =
+        validate_audio_buffer(samples, count, sample_rate_hz, kWindowSize);
+    if (v_status != DHADAK_STATUS_OK) {
+        return v_status;
+    }
+
+    std::vector<dhadak_hop_features_t> hops;
+    std::vector<InternalHopAux> aux;
+    const dhadak_status_t f_status =
+        extract_hop_features_internal(samples, count, sample_rate_hz, hop_ms, hops, &aux);
+    if (f_status != DHADAK_STATUS_OK) {
+        *out_result = dhadak_slot_health_t{};
+        return f_status;
+    }
+    return evaluate_slot_health_from_features(hops, aux, slot_start_ms, slot_end_ms, out_result);
 }
 
 const char* abstain_reason_message(int32_t reason) noexcept {

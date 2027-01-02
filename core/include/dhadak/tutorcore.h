@@ -540,6 +540,208 @@ DHADAK_API const char* DHADAK_CALL dhadak_slot_abstain_reason_message(int32_t re
 
 DHADAK_API const char* DHADAK_CALL dhadak_articulation_message(int32_t articulation);
 
+/* -------------------------------------------------------------------------
+ * U4: Bar-End Chord, Rhythm & 6-String Guitar Strumming Scorer
+ *     (DiagnosticTelemetryFrame v1.1)
+ *
+ * Execution & Thread-Safety Contract:
+ * - dhadak_strum_score_bar() runs strictly on Thread 3 (non-RT bar-end
+ *   scoring, volatile RAM only, zero disk I/O, zero network calls). Temporary
+ *   heap scratch buffers may be allocated and freed before return. NEVER call
+ *   from Thread 1 real-time audio callbacks (ADR-0001 Section 3).
+ * - All dhadak_*_name() functions are pure, noexcept, zero-alloc lookups that
+ *   return NULL for out-of-range enum codes.
+ *
+ * Time-Frame & Loopback Contract:
+ * - onset_err_ms, timing_drift, and chord_switch_delay_ms are computed in the
+ *   post-loopback grid frame (t_raw_ms - loopback_offset_ms), subtracting
+ *   loopback_offset_ms EXACTLY ONCE. out_frame->loopback_offset_ms records
+ *   the input value strictly for audit and must never be subtracted again.
+ *
+ * Struct Tail & Error Policy:
+ * - For every active chord voicing (prev_chord when has_prev_chord == 1, and
+ *   expected_slots[0..expected_slot_count-1].chord), callers MUST populate
+ *   frets[v][0..profile->string_count-1] explicitly (0 = open string,
+ *   -1 = muted). Unused input tail slots (expected_slots[expected_slot_count..31],
+ *   frets[voicing_count..7], frets[v][string_count..11], prev_chord when
+ *   has_prev_chord == 0, and _reserved fields) are ignored on input.
+ * - On ANY non-DHADAK_STATUS_OK return, *out_frame is zero-initialized.
+ * - On DHADAK_STATUS_OK, *out_frame is fully populated with unused tail
+ *   entries zeroed.
+ * ------------------------------------------------------------------------- */
+
+#define DHADAK_TELEMETRY_SCHEMA_VERSION "1.1.0"
+#define DHADAK_MAX_VOICINGS 8U
+#define DHADAK_MAX_EXPECTED_SLOTS 32U
+#define DHADAK_MAX_STROKE_EVENTS 64U
+#define DHADAK_MAX_EXERCISE_ID_LEN 64U
+#define DHADAK_MAX_METER_LEN 16U
+#define DHADAK_SWING_RATIO_MIN 0.50
+#define DHADAK_SWING_RATIO_MAX 0.67
+#define DHADAK_MIN_TARGET_BPM 20.0
+#define DHADAK_MAX_TARGET_BPM 300.0
+#define DHADAK_MAX_BAR_DURATION_MS 30000.0
+#define DHADAK_MAX_LOOPBACK_OFFSET_MS 30000.0
+#define DHADAK_MAX_TUNING_OFFSET_CENTS 1200.0
+
+typedef enum dhadak_timing_drift_label_t {
+    DHADAK_DRIFT_ON_TIME = 0,
+    DHADAK_DRIFT_SLIGHT_RUSH = 1,
+    DHADAK_DRIFT_RUSHING = 2,
+    DHADAK_DRIFT_SLIGHT_DRAG = 3,
+    DHADAK_DRIFT_DRAGGING = 4,
+    DHADAK_DRIFT_UNEVEN_GROOVE = 5
+} dhadak_timing_drift_label_t;
+
+typedef enum dhadak_stroke_label_t {
+    DHADAK_STROKE_NONE = 0,
+    DHADAK_STROKE_DOWN = 1,
+    DHADAK_STROKE_UP = 2,
+    DHADAK_STROKE_DIRECTION_UNKNOWN = 3,
+    DHADAK_STROKE_MISSED = 4,
+    DHADAK_STROKE_CHUCK = 5,
+    DHADAK_STROKE_PALM_MUTE = 6
+} dhadak_stroke_label_t;
+
+typedef enum dhadak_gesture_type_t {
+    DHADAK_GESTURE_STRUM = 0,
+    DHADAK_GESTURE_CHUCK = 1,
+    DHADAK_GESTURE_PALM_MUTE = 2
+} dhadak_gesture_type_t;
+
+typedef enum dhadak_accent_level_t {
+    DHADAK_ACCENT_STRONG = 0,
+    DHADAK_ACCENT_NORMAL = 1,
+    DHADAK_ACCENT_LIGHT = 2,
+    DHADAK_ACCENT_GHOST = 3
+} dhadak_accent_level_t;
+
+typedef enum dhadak_subdivision_t {
+    DHADAK_SUBDIV_QUARTER = 0,
+    DHADAK_SUBDIV_EIGHTH = 1,
+    DHADAK_SUBDIV_SIXTEENTH = 2,
+    DHADAK_SUBDIV_TRIPLET = 3
+} dhadak_subdivision_t;
+
+typedef enum dhadak_stroke_articulation_t {
+    DHADAK_STROKE_ART_CLEAN = 0,
+    DHADAK_STROKE_ART_BUZZ = 1,
+    DHADAK_STROKE_ART_DEAD = 2,
+    DHADAK_STROKE_ART_ABSTAIN = 3,
+    DHADAK_STROKE_ART_CHUCK = 4,
+    DHADAK_STROKE_ART_PALM_MUTE = 5,
+    DHADAK_STROKE_ART_MISSED = 6
+} dhadak_stroke_articulation_t;
+
+/* Fixed-size zero-pointer POD struct (392 bytes exact on LP64 and LLP64, align 4). */
+typedef struct dhadak_chord_voicing_t {
+    uint32_t pitch_class_mask;
+    uint32_t voicing_count;
+    int32_t frets[DHADAK_MAX_VOICINGS][DHADAK_MAX_STRINGS];
+} dhadak_chord_voicing_t;
+
+/* Fixed-size zero-pointer POD struct (416 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_expected_slot_t {
+    double beat_position;
+    int32_t subdivision;
+    int32_t expected_direction;
+    int32_t gesture;
+    int32_t accent;
+    dhadak_chord_voicing_t chord;
+} dhadak_expected_slot_t;
+
+/* Fixed-size zero-pointer POD struct (13848 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_strum_bar_request_t {
+    char exercise_id[DHADAK_MAX_EXERCISE_ID_LEN];
+    uint32_t bar_index;
+    uint32_t meter_num;
+    uint32_t meter_den;
+    uint32_t hop_ms;
+    double target_bpm;
+    double swing_ratio;
+    double bar_start_ms;
+    double bar_duration_ms;
+    double loopback_offset_ms;
+    int32_t loopback_source;
+    int32_t has_prev_chord;
+    double tuning_offset_cents_max;
+    dhadak_chord_voicing_t prev_chord;
+    uint32_t expected_slot_count;
+    uint32_t _reserved;
+    dhadak_expected_slot_t expected_slots[DHADAK_MAX_EXPECTED_SLOTS];
+} dhadak_strum_bar_request_t;
+
+/* Fixed-size zero-pointer POD struct (32 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_timing_drift_t {
+    double mean_ms;
+    double slope_ms_per_beat;
+    double iqr_ms;
+    int32_t label;
+    uint32_t matched_count;
+} dhadak_timing_drift_t;
+
+/* Fixed-size zero-pointer POD struct (168 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_stroke_event_t {
+    uint32_t slot;
+    int32_t expected;
+    int32_t detected;
+    int32_t accent_ok;
+    double dir_conf;
+    double onset_err_ms;
+    double rms_rel_db;
+    int32_t articulation;
+    int32_t slot_abstain_reason;
+    uint32_t strings_missing_count;
+    uint32_t extra_open_strings_count;
+    uint32_t strings_missing[DHADAK_MAX_STRINGS];
+    uint32_t extra_open_strings[DHADAK_MAX_STRINGS];
+    int32_t is_extra;
+    uint32_t _reserved;
+    double onset_grid_ms;
+} dhadak_stroke_event_t;
+
+/* Fixed-size zero-pointer POD struct (11040 bytes exact on LP64 and LLP64, align 8). */
+typedef struct dhadak_telemetry_frame_t {
+    char schema_version[DHADAK_MAX_SCHEMA_VERSION_LEN];
+    char instrument_profile_id[DHADAK_MAX_PROFILE_ID_LEN];
+    char exercise_id[DHADAK_MAX_EXERCISE_ID_LEN];
+    char meter[DHADAK_MAX_METER_LEN];
+    uint32_t bar_index;
+    int32_t capo_fret;
+    double target_bpm;
+    double swing_ratio;
+    double loopback_offset_ms;
+    int32_t loopback_source;
+    int32_t clipping_flag;
+    double snr_db;
+    double rt60_proxy_ms;
+    double tuning_offset_cents_max;
+    double confidence;
+    int32_t abstain_reason;
+    int32_t has_chord_switch_delay;
+    double chord_switch_delay_ms;
+    dhadak_timing_drift_t timing_drift;
+    int32_t has_wrist_vision_summary;
+    uint32_t stroke_event_count;
+    dhadak_stroke_event_t stroke_events[DHADAK_MAX_STROKE_EVENTS];
+} dhadak_telemetry_frame_t;
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_strum_score_bar(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    const dhadak_instrument_profile_t* profile,
+    const dhadak_strum_bar_request_t* request,
+    dhadak_telemetry_frame_t* out_frame
+);
+
+DHADAK_API const char* DHADAK_CALL dhadak_loopback_source_name(int32_t source);
+DHADAK_API const char* DHADAK_CALL dhadak_abstain_reason_name(int32_t reason);
+DHADAK_API const char* DHADAK_CALL dhadak_slot_abstain_reason_name(int32_t reason);
+DHADAK_API const char* DHADAK_CALL dhadak_timing_drift_label_name(int32_t label);
+DHADAK_API const char* DHADAK_CALL dhadak_stroke_label_name(int32_t label);
+DHADAK_API const char* DHADAK_CALL dhadak_stroke_articulation_name(int32_t articulation);
+
 #ifdef __cplusplus
 }
 #endif
