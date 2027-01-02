@@ -50,6 +50,7 @@ MAX_AUDIO_BODY_BYTES = 6 * 1024 * 1024
 MAX_AUDIO_BASE64_CHARS = ((MAX_AUDIO_SAMPLES * 4 + 2) // 3) * 4
 MAX_CONCURRENT_REQUESTS = 16
 SOCKET_READ_TIMEOUT_S = 10.0
+_MAX_CONTENT_LENGTH_DIGITS = 20
 
 STATIC_ASSETS: dict[str, tuple[str, str]] = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -269,6 +270,16 @@ class _PracticeRequestHandler(BaseHTTPRequestHandler):
         # Never log PCM payloads, headers, request bodies, query strings, or client IPs.
         return
 
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        # BaseHTTPRequestHandler emits plain dict headers without get_all on HTTP/0.9 requests.
+        if self.request_version == "HTTP/0.9" or not hasattr(self.headers, "get_all"):
+            self.request_version = self.protocol_version
+            self._send_json(400, {"error": "bad_request"}, drain_unread=True)
+            return False
+        return True
+
     def handle_expect_100(self) -> bool:
         self._send_json(417, {"error": "expectation_failed"}, drain_unread=True)
         return False
@@ -360,7 +371,11 @@ class _PracticeRequestHandler(BaseHTTPRequestHandler):
                 return {}
             raise _HTTPError(400, "missing_content_length")
         stripped_len = raw_len.strip()
-        if not stripped_len.isascii() or not stripped_len.isdigit():
+        if (
+            not stripped_len.isascii()
+            or not stripped_len.isdigit()
+            or len(stripped_len) > _MAX_CONTENT_LENGTH_DIGITS
+        ):
             raise _HTTPError(400, "invalid_content_length")
         content_length = int(stripped_len)
         if content_length > max_bytes:
@@ -446,7 +461,9 @@ class _PracticeRequestHandler(BaseHTTPRequestHandler):
         _check_allowed_keys(body, allowed, ctx)
         if "pcm_f32_b64" not in body or "sample_rate_hz" not in body:
             raise ValueError(f"{ctx} requires pcm_f32_b64 and sample_rate_hz")
-        pcm = _decode_pcm_f32_b64(body["pcm_f32_b64"], min_samples=min_samples)
+        b64_pcm = body.pop("pcm_f32_b64")
+        pcm = _decode_pcm_f32_b64(b64_pcm, min_samples=min_samples)
+        del b64_pcm
         try:
             return action(pcm)
         finally:

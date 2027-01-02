@@ -65,6 +65,7 @@ void reset_to_abstain(
     res.classification = DHADAK_ARTICULATION_ABSTAIN;
     res.abstain_reason = reason;
     res.expected_tau_ms = expected_tau_ms;
+    res.matched_string_index = -1;
 }
 
 void compute_harmonic_salience(
@@ -329,6 +330,7 @@ dhadak_status_t check_string(
     out_result->fundamental_salience = f1_sal;
     out_result->upper_harmonic_ratio = upper_ratio;
     out_result->abstain_reason = DHADAK_ABSTAIN_NONE;
+    out_result->matched_string_index = static_cast<int32_t>(resolved_idx);
 
     if (decay_ratio < 0.08 || (decay_ratio < 0.25 && measured_tau_ms < 120.0) ||
         (upper_ratio < 0.04 && decay_ratio < 0.55)) {

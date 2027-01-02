@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
+import math
 import threading
 from array import array
 from pathlib import Path
 
 import pytest
 
+import dhadak.practice_session as ps_mod
 from dhadak.audio_capture import (
     NATIVE_SAMPLE_RATE_HZ,
     DhadakAudioError,
@@ -16,6 +19,7 @@ from dhadak.audio_capture import (
 )
 from dhadak.drill_catalog import load_starter_drill, load_starter_drills
 from dhadak.dsp import DSP_STRING_CHECK_MIN_SAMPLES, AbstainReason
+from dhadak.feedback_log import FEEDBACK_KEYS
 from dhadak.instrument_profile import get_seed_profile
 from dhadak.pedagogy_policy import DrillGraph
 from dhadak.practice_session import (
@@ -294,8 +298,13 @@ def test_practice_session_profile_reset_12_8_16s_and_feedback_dedupe(tmp_path: P
             == 2
         )
         # Handedness-only change clears tuner/string checks without losing bar_index.
+        bar_before_hand = session.snapshot()["bar_index"]
+        session.check_string_audio(generate_string_pluck(82.41, 0.35), string_index=0)
         hand = session.update_profile(handedness="left")
         assert hand["handedness"] == "left"
+        assert hand["bar_index"] == bar_before_hand
+        assert hand["tuner"]["status"] == "idle"
+        assert all(s["state"] == "pending" for s in hand["string_check"]["strings"])
     finally:
         session.close()
 
@@ -348,7 +357,6 @@ def test_practice_session_simplify_floor_dag_exhaustion_and_generation_guard(
             session.evaluate_tuner_audio(generate_string_pluck(82.41, 0.2))
         assert exc_info.value.status == DhadakStatus.NOT_ACTIVE
         assert session.snapshot()["tuner"]["status"] == "idle"
-        monkeypatch.setattr(ps_mod, "evaluate_tuning", orig_eval)
 
         # Abstained MISSED slot alongside rushing keeps 'rushing' situation (never 'missed_strum').
         rush_lesson = session._graph.get_lesson(session._state.current_exercise_id)
@@ -495,4 +503,213 @@ def test_concurrent_score_bar_audio_rejects_stale_commit(
         assert session.snapshot()["bar_index"] == 1
     finally:
         first_committed.set()
+        session.close()
+
+
+@pytest.mark.unit
+def test_check_string_auto_match_buzz_uses_lp_index_and_inactive_fast_fail(
+    tmp_path: Path,
+) -> None:
+    session = PracticeSession(feedback_dir=tmp_path / "fb_auto")
+    try:
+        # Inactive callers fail closed with NOT_ACTIVE before PCM validation/copy.
+        with pytest.raises(DhadakAudioError) as exc_chk:
+            session.check_string_audio(array("f", [0.0]) * 10, sample_rate_hz=44100)
+        assert exc_chk.value.status == DhadakStatus.NOT_ACTIVE
+        with pytest.raises(DhadakAudioError) as exc_bar:
+            session.score_bar_audio(array("f", [0.0]) * 10, sample_rate_hz=44100)
+        assert exc_bar.value.status == DhadakStatus.NOT_ACTIVE
+
+        session.start_mic(permission_granted=True)
+        # [M1] High E4 buzz (seed=47) must auto-match String 6 (index 5), never drop.
+        e4_buzz = generate_string_pluck(329.63, 0.4, mode="buzz", seed=47)
+        snap_e4 = session.check_string_audio(e4_buzz, string_index=-1)
+        assert snap_e4["string_check"]["strings"][5]["state"] == "buzz"
+        # D3 (146.83 Hz) and G3 (196.0 Hz) heavy 2.7/3.9 kHz rattle map to indices 2 and 3.
+        d3_heavy = generate_string_pluck(146.83, 0.4, mode="buzz", buzz_tone_hz=2700.0, seed=71)
+        for i in range(len(d3_heavy)):
+            t = i / NATIVE_SAMPLE_RATE_HZ
+            rattle = 0.18 * (1 if i % 12 < 6 else -1) * math.exp(-4.0 * t)
+            d3_heavy[i] = max(-0.95, min(0.95, d3_heavy[i] + rattle))
+        snap_d3 = session.check_string_audio(d3_heavy, string_index=-1)
+        assert snap_d3["string_check"]["strings"][2]["state"] == "buzz"
+        g3_heavy = generate_string_pluck(196.0, 0.4, mode="buzz", buzz_tone_hz=2700.0, seed=72)
+        snap_g3 = session.check_string_audio(g3_heavy, string_index=-1)
+        assert snap_g3["string_check"]["strings"][3]["state"] == "buzz"
+    finally:
+        session.close()
+
+
+@pytest.mark.unit
+def test_score_bar_window_coaching_hints_advance_feedback_cap_and_voicing_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def _frame(
+        lesson_id: str,
+        bar_idx: int,
+        drift: TimingDriftLabel,
+        art: StrokeArticulation,
+        detected: StrokeLabel = StrokeLabel.DOWN,
+        abstain: AbstainReason = AbstainReason.NONE,
+    ) -> DiagnosticTelemetryFrame:
+        return DiagnosticTelemetryFrame(
+            schema_version="1.1.0",
+            instrument_profile_id="guitar_steel_standard",
+            exercise_id=lesson_id,
+            bar_index=bar_idx,
+            meter="4/4",
+            target_bpm=60.0,
+            swing_ratio=0.5,
+            capo_fret=0,
+            loopback_offset_ms=0.0,
+            loopback_source=LoopbackSource.CHIRP_SAFE_DB,
+            snr_db=20.0,
+            clipping_flag=False,
+            rt60_proxy_ms=100.0,
+            tuning_offset_cents_max=0.0,
+            confidence=0.9,
+            abstain_reason=abstain,
+            timing_drift=TimingDrift(0.0, 0.0, 2.0, drift),
+            chord_switch_delay_ms=None,
+            stroke_events=(
+                StrokeEvent(
+                    slot=0,
+                    expected=StrokeLabel.DOWN,
+                    detected=detected,
+                    dir_conf=0.9,
+                    onset_err_ms=0.0,
+                    rms_rel_db=0.0,
+                    accent_ok=True,
+                    articulation=art,
+                    strings_missing=(),
+                    extra_open_strings=(),
+                    slot_abstain_reason=SlotAbstainReason.NONE,
+                ),
+            ),
+        )
+
+    fb_dir = tmp_path / "fb_m2"
+    session = PracticeSession(feedback_dir=fb_dir)
+    try:
+        session.start_mic(permission_granted=True)
+        lid = session.snapshot()["exercise_id"]
+        pcm = _make_bar_pcm(0.5)
+
+        # [M2] RUSHING -> ON_TIME clean must emit 'rushing' (never 'missed_strum').
+        seq = iter(
+            [
+                _frame(lid, 0, TimingDriftLabel.RUSHING, StrokeArticulation.CLEAN),
+                _frame(lid, 1, TimingDriftLabel.ON_TIME, StrokeArticulation.CLEAN),
+            ]
+        )
+        monkeypatch.setattr(ps_mod, "score_strum_bar", lambda *_a, **_k: next(seq))
+        assert session.score_bar_audio(pcm)["coach_card"]["situation"] == "rushing"
+        assert session.score_bar_audio(pcm)["coach_card"]["situation"] == "rushing"
+
+        # [M2] DEAD -> CLEAN keeps 'dead_string' (never 'buzz'); DEAD -> BUZZ switches to 'buzz'.
+        dead_seq = iter(
+            [
+                _frame(lid, 0, TimingDriftLabel.ON_TIME, StrokeArticulation.DEAD),
+                _frame(lid, 1, TimingDriftLabel.ON_TIME, StrokeArticulation.CLEAN),
+            ]
+        )
+        s_dead = PracticeSession(feedback_dir=tmp_path / "fb_dead")
+        try:
+            s_dead.start_mic(permission_granted=True)
+            monkeypatch.setattr(ps_mod, "score_strum_bar", lambda *_a, **_k: next(dead_seq))
+            assert s_dead.score_bar_audio(pcm)["coach_card"]["situation"] == "dead_string"
+            assert s_dead.score_bar_audio(pcm)["coach_card"]["situation"] == "dead_string"
+        finally:
+            s_dead.close()
+
+        buzz_seq = iter(
+            [
+                _frame(lid, 0, TimingDriftLabel.ON_TIME, StrokeArticulation.DEAD),
+                _frame(lid, 1, TimingDriftLabel.ON_TIME, StrokeArticulation.BUZZ),
+            ]
+        )
+        s_buzz = PracticeSession(feedback_dir=tmp_path / "fb_buzz")
+        try:
+            s_buzz.start_mic(permission_granted=True)
+            monkeypatch.setattr(ps_mod, "score_strum_bar", lambda *_a, **_k: next(buzz_seq))
+            assert s_buzz.score_bar_audio(pcm)["coach_card"]["situation"] == "dead_string"
+            assert s_buzz.score_bar_audio(pcm)["coach_card"]["situation"] == "buzz"
+        finally:
+            s_buzz.close()
+
+        # StrokeArticulation.MISSED (even when detected != MISSED) emits 'missed_strum'.
+        s_miss = PracticeSession(feedback_dir=tmp_path / "fb_miss")
+        try:
+            s_miss.start_mic(permission_granted=True)
+            missed_art = _frame(
+                lid,
+                0,
+                TimingDriftLabel.ON_TIME,
+                StrokeArticulation.MISSED,
+                detected=StrokeLabel.DOWN,
+            )
+            monkeypatch.setattr(ps_mod, "score_strum_bar", lambda *_a, **_k: missed_art)
+            assert s_miss.score_bar_audio(pcm)["coach_card"]["situation"] == "missed_strum"
+        finally:
+            s_miss.close()
+
+        # [M3] ADVANCE_DRILL anchors feedback to the completed drill/bar before reset.
+        adv_fb_dir = tmp_path / "fb_adv"
+        s_adv = PracticeSession(feedback_dir=adv_fb_dir)
+        try:
+            s_adv.start_mic(permission_granted=True)
+            orig_id = s_adv.snapshot()["exercise_id"]
+            # Speed floor/max advances after clean streaks; force 12 clean bars to trigger ADVANCE.
+            bar_counter = 0
+
+            def _clean_frame(*_a: object, **_k: object) -> DiagnosticTelemetryFrame:
+                nonlocal bar_counter
+                snap_id = s_adv.snapshot()["exercise_id"]
+                f = _frame(snap_id, bar_counter, TimingDriftLabel.ON_TIME, StrokeArticulation.CLEAN)
+                bar_counter += 1
+                return f
+
+            monkeypatch.setattr(ps_mod, "score_strum_bar", _clean_frame)
+            advanced_snap = None
+            completed_bar = -1
+            for _ in range(30):
+                prev_bar = s_adv.snapshot()["bar_index"]
+                snap = s_adv.score_bar_audio(pcm)
+                if snap["exercise_id"] != orig_id:
+                    advanced_snap = snap
+                    completed_bar = prev_bar
+                    break
+            assert advanced_snap is not None
+            assert advanced_snap["bar_index"] == 0
+            assert advanced_snap["feedback"]["disabled"] is False
+            s_adv.record_played_it_right()
+            files = list(adv_fb_dir.glob("feedback_*.json"))
+            assert len(files) == 1
+            entries = json.loads(files[0].read_text(encoding="utf-8"))
+            assert len(entries) == 1
+            assert set(entries[0].keys()) == FEEDBACK_KEYS
+            assert entries[0]["exercise_id"] == orig_id
+            assert entries[0]["bar_index"] == completed_bar
+            assert entries[0]["fault_enum"] == "NONE"
+
+            # [M3] Hit 5/session cap -> 6th raises SessionConflictError & disables feedback.
+            for _ in range(4):
+                s_adv.score_bar_audio(pcm)
+                s_adv.record_played_it_right()
+            s_adv.score_bar_audio(pcm)
+            assert s_adv.snapshot()["feedback"]["disabled"] is True
+            with pytest.raises(SessionConflictError, match="cap reached"):
+                s_adv.record_played_it_right()
+        finally:
+            s_adv.close()
+
+        # [M3] update_profile converts voicing ValueError into SessionConflictError (HTTP 409).
+        monkeypatch.setattr(
+            ps_mod,
+            "_convert_event_voicing",
+            lambda *_a, **_k: (_ for _ in ()).throw(ValueError("exceeds max fret")),
+        )
+        with pytest.raises(SessionConflictError, match="exceeds max fret"):
+            session.update_profile(capo_fret=3)
+    finally:
         session.close()

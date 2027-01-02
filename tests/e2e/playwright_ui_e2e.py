@@ -122,8 +122,18 @@ def _wait_until(predicate: object, *, timeout_s: float = 5.0) -> None:
 
 
 def _assert_dom_jargon_free(page: object) -> None:
-    visible = page.evaluate("document.body.innerText")  # type: ignore[attr-defined]
-    for raw_line in visible.splitlines():
+    lines: list[str] = page.evaluate(  # type: ignore[attr-defined]
+        """() => {
+          const out = [...document.body.innerText.split(/\\r?\\n/)];
+          if (document.title) out.push(document.title);
+          document.querySelectorAll('[aria-label]').forEach((el) => {
+            const val = el.getAttribute('aria-label');
+            if (val) out.push(val);
+          });
+          return out;
+        }"""
+    )
+    for raw_line in lines:
         line = raw_line.strip()
         if not line:
             continue
@@ -166,13 +176,22 @@ def main() -> int:
                         console_errors: list[str] = []
                         page_errors: list[str] = []
                         external_requests: list[str] = []
+                        expected_abort_errors: list[str] = []
+                        expect_revoke_abort = False
 
-                        page.on(
-                            "console",
-                            lambda msg: (
-                                console_errors.append(msg.text) if msg.type == "error" else None
-                            ),
-                        )
+                        def _on_console(msg: object) -> None:
+                            if msg.type != "error":  # type: ignore[attr-defined]
+                                return
+                            text = msg.text  # type: ignore[attr-defined]
+                            if (
+                                expect_revoke_abort
+                                and text == "Failed to load resource: net::ERR_FAILED"
+                            ):
+                                expected_abort_errors.append(text)
+                            else:
+                                console_errors.append(text)
+
+                        page.on("console", _on_console)
                         page.on("pageerror", lambda exc: page_errors.append(str(exc)))
                         page.on(
                             "request",
@@ -338,7 +357,8 @@ def main() -> int:
                             "() => document.getElementById('capo-badge').hidden === true"
                         )
 
-                        # Hide while /api/session/start is in flight: server & UI must end stopped.
+                        # Hide, then become visible while /api/session/start is still held:
+                        # UI must NEVER display 'listening' without live local mediaStream/audioCtx.
                         page.evaluate(
                             """() => {
                               window.__origFetch = window.fetch.bind(window);
@@ -367,12 +387,9 @@ def main() -> int:
                                 value: 'hidden',
                               });
                               document.dispatchEvent(new Event('visibilitychange'));
-                              if (window.__releaseStart) window.__releaseStart();
-                              window.fetch = window.__origFetch;
                             }"""
                         )
                         _wait_until(lambda: session.snapshot()["mic_state"] == "stopped")
-                        _wait_mic_state(page, "stopped")
                         page.evaluate(
                             """() => {
                               Object.defineProperty(document, 'visibilityState', {
@@ -383,8 +400,58 @@ def main() -> int:
                             }"""
                         )
                         _wait_mic_state(page, "stopped")
+                        assert page.locator("#mic-status").get_attribute("data-state") == "stopped"
+                        page.evaluate(
+                            """() => {
+                              if (window.__releaseStart) window.__releaseStart();
+                              window.fetch = window.__origFetch;
+                            }"""
+                        )
+                        _wait_until(lambda: session.snapshot()["mic_state"] == "stopped")
+                        _wait_mic_state(page, "stopped")
 
-                        # track.ended triggers /api/session/revoke.
+                        # Rapid Stop -> Start: stale /api/session/stop must not clobber Start.
+                        page.click("#mic-toggle")
+                        _wait_mic_state(page, "listening")
+                        page.evaluate(
+                            """() => {
+                              window.__origFetchStop = window.fetch.bind(window);
+                              window.__stopHeld = false;
+                              window.__releaseStop = null;
+                              window.fetch = async (url, opts) => {
+                                if (url === '/api/session/stop') {
+                                  window.__stopHeld = true;
+                                  await new Promise((resolve) => {
+                                    window.__releaseStop = resolve;
+                                  });
+                                  window.__stopHeld = false;
+                                }
+                                return window.__origFetchStop(url, opts);
+                              };
+                            }"""
+                        )
+                        page.click("#mic-toggle")  # Stop (held)
+                        page.wait_for_function("() => window.__stopHeld === true")
+                        page.click("#mic-toggle")  # Start immediately
+                        page.evaluate(
+                            """() => {
+                              if (window.__releaseStop) window.__releaseStop();
+                              window.fetch = window.__origFetchStop;
+                            }"""
+                        )
+                        _wait_mic_state(page, "listening")
+                        assert session.snapshot()["mic_state"] == "listening"
+
+                        # track.ended triggers revoke; on network failure UI still fails closed.
+                        expect_revoke_abort = True
+                        page.route("**/api/session/revoke", lambda route: route.abort())
+                        page.evaluate("window.__dhadakTestSynth.endTrack()")
+                        _wait_mic_state(page, "revoked")
+                        assert page.locator("#mic-toggle").get_attribute("aria-pressed") == "false"
+                        _wait_until(lambda: len(expected_abort_errors) >= 1)
+                        assert len(expected_abort_errors) == 1, expected_abort_errors
+                        expect_revoke_abort = False
+                        page.unroute("**/api/session/revoke")
                         page.click("#mic-toggle")
                         _wait_mic_state(page, "listening")
                         page.evaluate("window.__dhadakTestSynth.endTrack()")
@@ -435,6 +502,7 @@ def main() -> int:
                 for item in entries:
                     assert set(item.keys()) == FEEDBACK_KEYS
 
+                assert len(expected_abort_errors) == 1, expected_abort_errors
                 assert not console_errors, f"Console errors: {console_errors}"
                 assert not page_errors, f"Page errors: {page_errors}"
                 assert not external_requests, f"External requests: {external_requests}"
@@ -444,6 +512,7 @@ def main() -> int:
                 server.shutdown()
                 server.server_close()
                 thread.join(timeout=5.0)
+                assert not thread.is_alive()
 
 
 if __name__ == "__main__":

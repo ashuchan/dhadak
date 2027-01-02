@@ -31,6 +31,7 @@ from dhadak.audio_capture import (
 from dhadak.coach_renderer import CoachCandidateProvider, CoachRenderer, RenderedCoaching
 from dhadak.diagnosis_aggregator import (
     MAX_WINDOW_BARS,
+    AggregatorConfig,
     FactualAnchors,
     FaultKind,
     aggregate_diagnosis,
@@ -84,6 +85,7 @@ from dhadak.telemetry_schema import (
     StrokeArticulation,
     StrokeLabel,
     Subdivision,
+    TimingDriftLabel,
     _require_bool,
     _require_str_choice,
 )
@@ -283,6 +285,8 @@ def _convert_event_voicing(
 
 
 def _gesture_to_slot_enums(event: TabEvent) -> tuple[GestureType, StrokeLabel]:
+    # U4 scores rasgueado and pluck attacks on the strum timing/chord path; only percussive
+    # hits switch GestureType away from STRUM.
     gtype = event.gesture.type
     if gtype in ("chuck", "golpe"):
         return (GestureType.CHUCK, StrokeLabel.CHUCK)
@@ -290,6 +294,47 @@ def _gesture_to_slot_enums(event: TabEvent) -> tuple[GestureType, StrokeLabel]:
         return (GestureType.PALM_MUTE, StrokeLabel.PALM_MUTE)
     label = StrokeLabel.UP if event.gesture.direction == "up" else StrokeLabel.DOWN
     return (GestureType.STRUM, label)
+
+
+def _extract_window_coaching_hints(
+    candidate_window: Sequence[DiagnosticTelemetryFrame],
+    fallback_frame: DiagnosticTelemetryFrame,
+) -> tuple[TimingDriftLabel, bool, bool]:
+    """Derive renderer hints from scored window frames so copy matches aggregate diagnosis."""
+    detuned_limit = AggregatorConfig().detuned_cents_threshold
+    scored_frames = [
+        f
+        for f in candidate_window
+        if f.abstain_reason == AbstainReason.NONE and f.tuning_offset_cents_max <= detuned_limit
+    ]
+    timing_drift = fallback_frame.timing_drift.label
+    for f in reversed(scored_frames):
+        if f.timing_drift.label != TimingDriftLabel.ON_TIME:
+            timing_drift = f.timing_drift.label
+            break
+    is_missed = False
+    is_dead = False
+    latest_art_checked = False
+    for f in reversed(scored_frames):
+        non_abstained = [
+            ev
+            for ev in f.stroke_events
+            if ev.expected != StrokeLabel.NONE
+            and ev.slot_abstain_reason == SlotAbstainReason.NONE
+            and ev.articulation != StrokeArticulation.ABSTAIN
+        ]
+        if any(
+            ev.detected == StrokeLabel.MISSED or ev.articulation == StrokeArticulation.MISSED
+            for ev in non_abstained
+        ):
+            is_missed = True
+        if not latest_art_checked:
+            if any(ev.articulation == StrokeArticulation.DEAD for ev in non_abstained):
+                is_dead = True
+                latest_art_checked = True
+            elif any(ev.articulation == StrokeArticulation.BUZZ for ev in non_abstained):
+                latest_art_checked = True
+    return (timing_drift, is_missed, is_dead)
 
 
 def lesson_to_strum_request(
@@ -465,7 +510,7 @@ class PracticeSession:
         self._last_feedback_meta: dict[str, Any] | None = None
         self._scored_bar_seq = 0
         self._last_scored_seq: int | None = None
-        self._logged_feedback_seqs: set[int] = set()
+        self._last_logged_seq: int | None = None
         self._last_directive = _make_status_directive(
             LadderAction.HOLD, self._state, self._state, lesson
         )
@@ -705,6 +750,8 @@ class PracticeSession:
         string_index: int | None = None,
     ) -> dict[str, Any]:
         """Run U1 capture passthrough and U2 capo-aware tuner on volatile 48 kHz PCM."""
+        with self._lock:
+            self._verify_active_audio_locked()
         buf = _copy_valid_pcm(samples, sample_rate_hz=sample_rate_hz, min_samples=TUNER_MIN_SAMPLES)
         try:
             with self._lock:
@@ -740,6 +787,8 @@ class PracticeSession:
         string_index: int = -1,
     ) -> dict[str, Any]:
         """Run U1 capture passthrough and U3 single-string articulation check."""
+        with self._lock:
+            self._verify_active_audio_locked()
         buf = _copy_valid_pcm(
             samples, sample_rate_hz=sample_rate_hz, min_samples=DSP_STRING_CHECK_MIN_SAMPLES
         )
@@ -758,18 +807,17 @@ class PracticeSession:
                 sample_rate_hz=sample_rate_hz,
                 library_path=self._library_path,
             )
-            resolved_idx: int | None = idx
+            # Reuse U3's 1.5 kHz LP-matched string index directly (single pass, buzz-safe).
             if idx < 0:
-                if result.classification == Articulation.ABSTAIN:
-                    resolved_idx = None
-                else:
-                    tune = evaluate_tuning(
-                        buf,
-                        profile,
-                        sample_rate_hz=sample_rate_hz,
-                        library_path=self._library_path,
-                    )
-                    resolved_idx = tune.matched_string_index
+                matched = result.matched_string_index
+                resolved_idx: int | None = (
+                    matched
+                    if result.classification != Articulation.ABSTAIN
+                    and 0 <= matched < profile.string_count
+                    else None
+                )
+            else:
+                resolved_idx = idx
             with self._lock:
                 self._assert_generations_locked(mic_gen, state_gen)
                 if resolved_idx is not None:
@@ -789,6 +837,8 @@ class PracticeSession:
         elapsed_seconds: float = 0.0,
     ) -> dict[str, Any]:
         """Score one bar end-to-end through U1 -> U4 -> U6 -> U7 strictly in RAM."""
+        with self._lock:
+            self._verify_active_audio_locked()
         loop_ms = _require_finite_float(loopback_offset_ms, "loopback_offset_ms")
         cents = _require_finite_float(tuning_offset_cents_max, "tuning_offset_cents_max")
         elapsed = _require_finite_float(elapsed_seconds, "elapsed_seconds")
@@ -841,17 +891,16 @@ class PracticeSession:
                     elapsed_seconds=elapsed,
                     pain_stop=pain,
                 )
-                scored_events = [
-                    ev for ev in frame.stroke_events if ev.expected != StrokeLabel.NONE
-                ]
+                timing_drift, is_missed, is_dead = _extract_window_coaching_hints(
+                    candidate_window, frame
+                )
                 non_abstained = [
                     ev
-                    for ev in scored_events
-                    if ev.slot_abstain_reason == SlotAbstainReason.NONE
+                    for ev in frame.stroke_events
+                    if ev.expected != StrokeLabel.NONE
+                    and ev.slot_abstain_reason == SlotAbstainReason.NONE
                     and ev.articulation != StrokeArticulation.ABSTAIN
                 ]
-                is_missed = any(ev.detected == StrokeLabel.MISSED for ev in non_abstained)
-                is_dead = any(ev.articulation == StrokeArticulation.DEAD for ev in non_abstained)
                 has_mud = FaultKind.ARTICULATION_BUZZ in summary.detected_faults or any(
                     ev.articulation in (StrokeArticulation.BUZZ, StrokeArticulation.DEAD)
                     for ev in non_abstained
@@ -862,7 +911,7 @@ class PracticeSession:
                     bar_index=frame.bar_index,
                     drill_seed=_drill_seed(tip_lesson.lesson_id),
                     age_band=tip_lesson.target_age_band,
-                    timing_drift=frame.timing_drift.label,
+                    timing_drift=timing_drift,
                     is_missed_strum=is_missed,
                     is_dead_string=is_dead,
                 )
@@ -871,7 +920,7 @@ class PracticeSession:
                 self._last_feedback_meta = {
                     "exercise_id": frame.exercise_id,
                     "bar_index": frame.bar_index,
-                    "fault_enum": summary.detected_faults[0].name,
+                    "fault_enum": directive.primary_fault.name,
                     "profile_id": frame.instrument_profile_id,
                     "snr_bucket": bucket_snr_db(frame.snr_db, abstain_reason=frame.abstain_reason),
                     "abstain_enum": frame.abstain_reason.name,
@@ -896,6 +945,13 @@ class PracticeSession:
                     self._reset_bar_window_locked(
                         clear_scored=False, clear_string_checks=False, prompt_active=has_mud
                     )
+                elif directive.ladder_action in (
+                    LadderAction.PAUSE_PAIN_STOP,
+                    LadderAction.PAUSE_RETUNE,
+                    LadderAction.PAUSE_ABSTAIN,
+                ):
+                    self._bar_index = frame.bar_index + 1
+                    self._string_check_prompt_active = False
                 else:
                     self._bar_index = frame.bar_index + 1
                     self._prev_chord = request.expected_slots[-1].chord
@@ -988,7 +1044,7 @@ class PracticeSession:
                     f"play a bar before marking it right "
                     f"(exercise_id={self._state.current_exercise_id!r})"
                 )
-            if self._last_scored_seq in self._logged_feedback_seqs:
+            if self._last_scored_seq == self._last_logged_seq:
                 raise SessionConflictError(
                     f"this bar was already marked right (bar_seq={self._last_scored_seq})"
                 )
@@ -996,7 +1052,7 @@ class PracticeSession:
                 self._feedback_logger.record(FeedbackEntry(**self._last_feedback_meta))
             except ValueError as exc:
                 raise SessionConflictError(str(exc)) from exc
-            self._logged_feedback_seqs.add(self._last_scored_seq)
+            self._last_logged_seq = self._last_scored_seq
             return self.snapshot()
 
     def _build_chord_vms(self, lesson: TabLesson) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -1044,8 +1100,7 @@ class PracticeSession:
             )
             _, can_simplify = self._speed_floor_and_can_simplify(lesson)
             already_logged = (
-                self._last_scored_seq is not None
-                and self._last_scored_seq in self._logged_feedback_seqs
+                self._last_scored_seq is not None and self._last_scored_seq == self._last_logged_seq
             )
             hit_lesson = (
                 self._last_scored_lesson if self._last_scored_lesson is not None else lesson

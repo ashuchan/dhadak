@@ -155,7 +155,7 @@ def test_full_u1_to_u8_guitar_coaching_loop_and_feedback_schema(tmp_path: Path) 
             session.score_bar_audio(clipped)
             session.record_played_it_right()
 
-            # 5. Pain-stop check, simplify, next drill, and Nylon toggle on steel-only chuck drill.
+            # 5. Pain-stop check, simplify, and next drill.
             pain_snap = session.score_bar_audio(clipped, pain_stop=True)
             assert pain_snap["coach_card"]["pause_session"] is True
             simplified = session.simplify_drill()

@@ -179,7 +179,7 @@ def test_u3_abi_layout_and_public_exports() -> None:
     assert _CClickCancelStats.estimated_delay_ms.offset == 8
     assert _CClickCancelStats.estimated_reduction_db.offset == 16
 
-    assert ctypes.sizeof(_CStringCheckResult) == 64
+    assert ctypes.sizeof(_CStringCheckResult) == 72
     assert _CStringCheckResult.classification.offset == 0
     assert _CStringCheckResult.abstain_reason.offset == 4
     assert _CStringCheckResult.expected_tau_ms.offset == 8
@@ -189,6 +189,8 @@ def test_u3_abi_layout_and_public_exports() -> None:
     assert _CStringCheckResult.fundamental_salience.offset == 40
     assert _CStringCheckResult.upper_harmonic_ratio.offset == 48
     assert _CStringCheckResult.confidence.offset == 56
+    assert _CStringCheckResult.matched_string_index.offset == 64
+    assert _CStringCheckResult.reserved.offset == 68
 
     assert (DSP_WINDOW_SIZE, DSP_MIN_HOP_MS, DSP_DEFAULT_HOP_MS, DSP_MAX_HOP_MS) == (
         2048,
@@ -688,6 +690,7 @@ def test_u3_check_string_all_strings_buzz_dead_and_abstain() -> None:
     auto_miss = check_string(miss_e2, guitar)
     assert auto_miss.classification == Articulation.CLEAN
     assert auto_miss.expected_tau_ms == guitar.decay_tau_ms[0]
+    assert auto_miss.matched_string_index == 0
 
     # Wrong-string / octave / harmonic pitches (E3, B3, E4, G#4) abstain when checking E2 (0).
     for wrong_midi in (52, 59, 64, 68):
@@ -697,6 +700,7 @@ def test_u3_check_string_all_strings_buzz_dead_and_abstain() -> None:
         assert wrong_res.abstain_reason == AbstainReason.LOW_CONFIDENCE
         assert wrong_res.expected_tau_ms == guitar.decay_tau_ms[0]
         assert wrong_res.measured_tau_ms == 0.0 and wrong_res.confidence == 0.0
+        assert wrong_res.matched_string_index == -1
 
     noisy_e2 = add_pink_noise(
         generate_string_pluck(_midi_freq(40), 0.4, mode="clean", seed=98), 15.0, seed=98
@@ -714,6 +718,9 @@ def test_u3_check_string_all_strings_buzz_dead_and_abstain() -> None:
 
     b3_buzz = generate_string_pluck(_midi_freq(59), 0.4, mode="buzz", buzz_tone_hz=2850.0, seed=130)
     assert check_string(b3_buzz, guitar, 4).classification == Articulation.BUZZ
+    e4_buzz = generate_string_pluck(_midi_freq(64), 0.4, mode="buzz", seed=47)
+    e4_auto = check_string(e4_buzz, guitar, -1)
+    assert e4_auto.classification == Articulation.BUZZ and e4_auto.matched_string_index == 5
     uke_buzz = generate_string_pluck(_midi_freq(67), 0.4, mode="buzz", seed=131)
     assert check_string(uke_buzz, high_g, 0).classification == Articulation.BUZZ
 

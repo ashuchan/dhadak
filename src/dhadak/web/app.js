@@ -22,6 +22,8 @@
   let latestState = null;
   let latestStartToken = null;
   let stopOnHideToken = null;
+  let stopInFlight = null;
+  let boundTrackHandlers = [];
 
   const byId = (id) => document.getElementById(id);
 
@@ -127,6 +129,7 @@
     if (notifyBeacon && latestStartToken !== null) {
       stopOnHideToken = latestStartToken;
     }
+    const shouldBeacon = Boolean(notifyBeacon && (hadActive || stopOnHideToken !== null));
     micToken += 1;
     const token = micToken;
     stopBeatPulse();
@@ -145,6 +148,12 @@
         zeroGain.disconnect();
         zeroGain = null;
       }
+      if (boundTrackHandlers.length > 0) {
+        boundTrackHandlers.forEach(({ track, handler }) => {
+          track.removeEventListener("ended", handler);
+        });
+        boundTrackHandlers = [];
+      }
       if (mediaStream) {
         mediaStream.getTracks().forEach((track) => track.stop());
         mediaStream = null;
@@ -157,15 +166,11 @@
     } finally {
       stoppingLocally = false;
     }
-    if ((hadActive || (notifyBeacon && stopOnHideToken !== null)) && !notifyRevoke) {
+    if (notifyRevoke) {
       if (latestState) {
-        latestState = { ...latestState, mic_state: "stopped", listen_only_mode: true };
+        latestState = { ...latestState, mic_state: "revoked", listen_only_mode: true };
       }
-      applyMicUi("stopped");
-    }
-    if (notifyBeacon && hadActive) {
-      sendPageHideBeacon();
-    } else if (notifyRevoke) {
+      applyMicUi("revoked");
       fetch("/api/session/revoke", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -177,7 +182,18 @@
           if (data && token === micToken) renderState(data);
         })
         .catch(() => {});
+      return token;
     }
+    if (hadActive || shouldBeacon) {
+      if (latestState) {
+        latestState = { ...latestState, mic_state: "stopped", listen_only_mode: true };
+      }
+      applyMicUi("stopped");
+    }
+    if (shouldBeacon) {
+      sendPageHideBeacon();
+    }
+    return token;
   }
 
   function encodeFloat32Base64(samples) {
@@ -198,7 +214,7 @@
 
   function resampleLinear(input, fromRate, toRate) {
     if (fromRate === toRate) {
-      return new Float32Array(input);
+      return input;
     }
     const ratio = fromRate / toRate;
     const maxInput = Math.floor(MAX_TARGET_SAMPLES * ratio);
@@ -306,6 +322,10 @@
     micToken = token;
     latestStartToken = token;
     stopOnHideToken = null;
+    if (stopInFlight !== null) {
+      await stopInFlight.catch(() => {});
+      if (token !== micToken) return;
+    }
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       await postJson("/api/session/start", { permission_granted: false }, { expectedToken: token });
       if (latestStartToken === token) latestStartToken = null;
@@ -365,12 +385,15 @@
       sourceSampleRate = ctx.sampleRate || TARGET_RATE;
       wipeChunks();
 
+      boundTrackHandlers = [];
       stream.getTracks().forEach((track) => {
-        track.addEventListener("ended", () => {
+        const handler = () => {
           if (!stoppingLocally) {
             teardownMic({ notifyRevoke: true });
           }
-        });
+        };
+        track.addEventListener("ended", handler);
+        boundTrackHandlers.push({ track, handler });
       });
 
       sourceNode = ctx.createMediaStreamSource(stream);
@@ -654,8 +677,14 @@
   function wireControls() {
     byId("mic-toggle").addEventListener("click", async () => {
       if (latestState && latestState.mic_state === "listening") {
-        teardownMic();
-        await postJson("/api/session/stop");
+        const stopToken = teardownMic();
+        const pending = postJson("/api/session/stop", {}, { expectedToken: stopToken });
+        stopInFlight = pending;
+        try {
+          await pending;
+        } finally {
+          if (stopInFlight === pending) stopInFlight = null;
+        }
       } else {
         await startMic();
       }
@@ -723,6 +752,15 @@
         if (!res.ok) return;
         const state = await res.json();
         if (expectedToken === micToken) {
+          if (
+            state &&
+            state.mic_state === "listening" &&
+            (mediaStream === null || audioCtx === null)
+          ) {
+            renderState({ ...state, mic_state: "stopped", listen_only_mode: true });
+            sendPageHideBeacon();
+            return;
+          }
           renderState(state);
         }
       } catch (_err) {
