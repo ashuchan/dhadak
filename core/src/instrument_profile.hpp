@@ -26,6 +26,11 @@ dhadak_status_t instrument_profile_with_overrides(
     dhadak_instrument_profile_t* out_profile
 ) noexcept;
 
+// Precondition: s is non-null. Checks [0, max_content_len] inclusive, so caller buffers must hold max_content_len + 1 bytes.
+bool bounded_cstr_len(const char* s, size_t max_content_len, size_t& out_len) noexcept;
+
+bool is_profile_id_char(char ch) noexcept;
+
 double midi_to_freq_hz(int32_t midi_pitch) noexcept;
 
 dhadak_status_t instrument_profile_target_pitch(

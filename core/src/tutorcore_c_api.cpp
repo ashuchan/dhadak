@@ -10,6 +10,7 @@
 #include "dsp_string_check.hpp"
 #include "instrument_profile.hpp"
 #include "loopback_estimator.hpp"
+#include "strum_scorer.hpp"
 #include "tuner_engine.hpp"
 
 struct dhadak_capture_session_t {
@@ -493,6 +494,50 @@ DHADAK_API const char* DHADAK_CALL dhadak_slot_abstain_reason_message(int32_t re
 
 DHADAK_API const char* DHADAK_CALL dhadak_articulation_message(int32_t articulation) {
     return dhadak::dsp::articulation_message(articulation);
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_strum_score_bar(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    const dhadak_instrument_profile_t* profile,
+    const dhadak_strum_bar_request_t* request,
+    dhadak_telemetry_frame_t* out_frame
+) {
+    try {
+        return dhadak::strum::score_bar(
+            samples, count, sample_rate_hz, profile, request, out_frame
+        );
+    } catch (...) {
+        if (out_frame != nullptr) {
+            *out_frame = dhadak_telemetry_frame_t{};
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_loopback_source_name(int32_t source) {
+    return dhadak::strum::loopback_source_name(source);
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_abstain_reason_name(int32_t reason) {
+    return dhadak::strum::abstain_reason_name(reason);
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_slot_abstain_reason_name(int32_t reason) {
+    return dhadak::strum::slot_abstain_reason_name(reason);
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_timing_drift_label_name(int32_t label) {
+    return dhadak::strum::timing_drift_label_name(label);
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_stroke_label_name(int32_t label) {
+    return dhadak::strum::stroke_label_name(label);
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_stroke_articulation_name(int32_t articulation) {
+    return dhadak::strum::stroke_articulation_name(articulation);
 }
 
 }  // extern "C"

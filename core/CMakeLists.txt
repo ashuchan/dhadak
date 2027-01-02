@@ -23,6 +23,11 @@ add_library(tutorcore SHARED
     src/dsp_health_gate.cpp
     src/dsp_click_cancel.cpp
     src/dsp_string_check.cpp
+    src/strum_align.cpp
+    src/strum_chord.cpp
+    src/strum_direction.cpp
+    src/strum_articulation.cpp
+    src/strum_scorer.cpp
     src/tutorcore_c_api.cpp
 )
 

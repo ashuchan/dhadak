@@ -526,3 +526,194 @@ def generate_speech_bleed_burst(
         sample = sum(w * math.sin(k * phase) for k, w in weights) / 2.8
         buf[i] = max(-1.0, min(1.0, amp * env * sample))
     return buf
+
+
+def _chord_harmonic_weights(
+    harmonic_weights: Sequence[float] | None,
+    rolloff_db_oct: float | None,
+) -> tuple[float, ...]:
+    if harmonic_weights is not None:
+        return tuple(_require_positive_finite(w, "harmonic_weight") for w in harmonic_weights)
+    if rolloff_db_oct is not None:
+        roll = _require_finite_number(rolloff_db_oct, "rolloff_db_oct")
+        if roll > 0.0:
+            raise ValueError(f"rolloff_db_oct must be <= 0, got {roll}")
+        return tuple(2.0 ** (roll * math.log2(k) / 6.0) for k in range(1, 6))
+    return (1.0, 0.55, 0.30, 0.18, 0.10)
+
+
+def generate_chord_strum(
+    midi_tuning: Sequence[int],
+    frets: Sequence[int],
+    *,
+    capo_fret: int = 0,
+    onset_s: float = 0.0,
+    direction: str = "D",
+    duration_s: float = 1.0,
+    pluck_dur_s: float = 0.7,
+    spread_s: float = 0.008,
+    gain: float = 1.0,
+    string_modes: Sequence[str] | None = None,
+    stray_open_strings: Sequence[int] = (),
+    omitted_strings: Sequence[int] = (),
+    harmonic_weights: Sequence[float] | None = None,
+    rolloff_db_oct: float | None = None,
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    seed: int = 0,
+) -> array:
+    """Synthesize one capo-aware chord strum with optional missing/stray/buzz/dead strings."""
+    if direction not in ("D", "U"):
+        raise ValueError(f"Unsupported stroke direction: {direction}")
+    if len(midi_tuning) != len(frets) or not midi_tuning:
+        raise ValueError(
+            "midi_tuning and frets must be non-empty and equal length, "
+            f"got {len(midi_tuning)} and {len(frets)}"
+        )
+    if string_modes is not None and len(string_modes) != len(midi_tuning):
+        raise ValueError(
+            "string_modes length must match midi_tuning length, "
+            f"got {len(string_modes)} and {len(midi_tuning)}"
+        )
+    dur = _require_positive_finite(duration_s, "duration_s")
+    t_onset = _require_finite_number(onset_s, "onset_s")
+    if t_onset < 0.0:
+        raise ValueError(f"onset_s must be >= 0, got {t_onset}")
+    pluck_dur = _require_positive_finite(pluck_dur_s, "pluck_dur_s")
+    spread = _require_finite_number(spread_s, "spread_s")
+    if spread < 0.0:
+        raise ValueError(f"spread_s must be >= 0, got {spread}")
+    resolved_gain = _require_positive_finite(gain, "gain")
+    weights = _chord_harmonic_weights(harmonic_weights, rolloff_db_oct)
+
+    n_samples = int(round(dur * sample_rate))
+    buf = array("f", [0.0]) * n_samples
+    omitted_set = set(omitted_strings)
+    stray_set = set(stray_open_strings)
+    active_entries: list[tuple[int, float, str]] = []
+    for s_idx, (open_midi, fret) in enumerate(zip(midi_tuning, frets, strict=True)):
+        if s_idx in omitted_set:
+            continue
+        if fret < 0:
+            if s_idx not in stray_set:
+                continue
+            sounding_midi = open_midi + capo_fret
+        else:
+            sounding_midi = open_midi + capo_fret + fret
+        freq = 440.0 * (2.0 ** ((sounding_midi - 69) / 12.0))
+        mode = "clean" if string_modes is None else string_modes[s_idx]
+        active_entries.append((s_idx, freq, mode))
+
+    if not active_entries:
+        return buf
+    if direction == "U":
+        active_entries.reverse()
+
+    nyquist = sample_rate * 0.5
+    attack_len = max(1, int(0.004 * sample_rate))
+    per_string_gain = (0.85 * resolved_gain) / max(1, len(active_entries))
+    for order_idx, (s_idx, freq, mode) in enumerate(active_entries):
+        if mode not in ("clean", "buzz", "dead"):
+            raise ValueError(f"Unsupported string mode: {mode}")
+        decay_rate = {"clean": 3.0, "buzz": 4.0, "dead": 22.0}[mode]
+        p_len = int(round(min(pluck_dur, max(0.05, dur - onset_s)) * sample_rate))
+        pluck = array("f", [0.0]) * p_len
+        rng = random.Random(seed + s_idx * 31)
+        for i in range(p_len):
+            t = i / sample_rate
+            attack = min(1.0, i / attack_len)
+            env = attack * math.exp(-decay_rate * t)
+            val = 0.0
+            for h_idx, w in enumerate(weights, start=1):
+                hf = freq * h_idx
+                if hf >= nyquist:
+                    break
+                val += w * math.sin(2.0 * math.pi * hf * t)
+            if mode == "buzz":
+                # Per-string rattle freqs prevent pi-phase cancellation across 8 ms spread.
+                rattle_a = 2730.0 + s_idx * 173.0
+                rattle_b = 4190.0 + s_idx * 191.0
+                rattle = (
+                    0.55 * math.sin(2.0 * math.pi * rattle_a * t + 0.3 * rng.random())
+                    + 0.45 * math.sin(2.0 * math.pi * rattle_b * t + 0.3 * rng.random())
+                    + 0.25 * (2.0 * rng.random() - 1.0)
+                )
+                val += rattle
+            pluck[i] = val * env
+        peak = max((abs(s) for s in pluck), default=0.0)
+        if peak > 0.0:
+            norm = per_string_gain / peak
+            for i in range(p_len):
+                pluck[i] *= norm
+        offset = int(round((onset_s + order_idx * spread) * sample_rate))
+        _mix_into(buf, pluck, offset, gain=1.0)
+    return buf
+
+
+def generate_mute_burst(
+    duration_s: float,
+    *,
+    onset_s: float = 0.0,
+    kind: str = "chuck",
+    tau_ms: float | None = None,
+    peak_dbfs: float = -8.0,
+    midi_tuning: Sequence[int] = (40, 45, 50, 55, 59, 64),
+    frets: Sequence[int] = (0, 2, 2, 0, 0, 0),
+    sample_rate: int = DEFAULT_SAMPLE_RATE,
+    seed: int = 0,
+) -> array:
+    """Synthesize a sharp-attack percussive chuck or damped palm-mute burst strictly in RAM."""
+    if kind not in ("chuck", "palm_mute"):
+        raise ValueError(f"Unsupported mute burst kind: {kind}")
+    dur = _require_positive_finite(duration_s, "duration_s")
+    t_onset = _require_finite_number(onset_s, "onset_s")
+    if t_onset < 0.0:
+        raise ValueError(f"onset_s must be >= 0, got {t_onset}")
+    resolved_tau_s = (
+        _require_positive_finite(tau_ms, "tau_ms") * 0.001
+        if tau_ms is not None
+        else (0.030 if kind == "chuck" else 0.110)
+    )
+    target_peak = 10.0 ** (_require_finite_number(peak_dbfs, "peak_dbfs") / 20.0)
+    n_samples = int(round(dur * sample_rate))
+    buf = array("f", [0.0]) * n_samples
+    start_idx = int(round(t_onset * sample_rate))
+    if start_idx >= n_samples:
+        return buf
+
+    rng = random.Random(seed)
+    attack_len = max(1, int(0.002 * sample_rate))
+    raw = [0.0] * (n_samples - start_idx)
+    if kind == "chuck":
+        for i in range(len(raw)):
+            t = i / sample_rate
+            attack = min(1.0, i / attack_len)
+            env = attack * math.exp(-t / resolved_tau_s)
+            if i > attack_len and env < 1e-6:
+                break
+            noise = rng.uniform(-1.0, 1.0)
+            click = math.sin(2.0 * math.pi * 1800.0 * t) * 0.05
+            raw[i] = env * (0.95 * noise + click)
+    else:
+        freqs = [
+            440.0 * (2.0 ** ((m + f - 69) / 12.0))
+            for m, f in zip(midi_tuning, frets, strict=True)
+            if f >= 0
+        ]
+        for i in range(len(raw)):
+            t = i / sample_rate
+            attack = min(1.0, i / attack_len)
+            env = attack * math.exp(-t / resolved_tau_s)
+            if i > attack_len and env < 1e-6:
+                break
+            val = sum(
+                math.sin(2.0 * math.pi * f * t) + 0.3 * math.sin(4.0 * math.pi * f * t)
+                for f in freqs
+            ) / max(1, len(freqs))
+            raw[i] = env * val
+
+    peak = max((abs(v) for v in raw), default=0.0)
+    if peak > 0.0:
+        scale = min(0.95, target_peak) / peak
+        for i, v in enumerate(raw):
+            buf[start_idx + i] = v * scale
+    return buf
