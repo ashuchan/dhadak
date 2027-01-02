@@ -7,7 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from tests.fixtures.audio_synth import generate_string_pluck, generate_strum_bar
+from tests.fixtures.audio_synth import (
+    add_fft_pink_noise,
+    add_pink_noise,
+    generate_cough_knock_burst,
+    generate_metronome_click_track,
+    generate_reverberant_bar,
+    generate_speech_bleed_burst,
+    generate_string_pluck,
+    generate_strum_bar,
+)
 from tests.fixtures.privacy_sentinel import assert_no_raw_media_written
 
 
@@ -96,3 +105,52 @@ def test_privacy_sentinel_allows_clean_dir_and_catches_raw_wav(tmp_path: Path) -
     with pytest.raises(AssertionError, match="leaked.wav"):
         with assert_no_raw_media_written(tmp_path):
             (tmp_path / "leaked.wav").write_bytes(b"RIFF")
+
+
+@pytest.mark.unit
+def test_u3_fixture_extensions_and_backward_compatibility() -> None:
+    base_pluck = generate_string_pluck(246.94, 0.2, mode="buzz", seed=11)
+    default_pluck = generate_string_pluck(246.94, 0.2, mode="buzz", buzz_tone_hz=2730.0, seed=11)
+    shifted_pluck = generate_string_pluck(246.94, 0.2, mode="buzz", buzz_tone_hz=2850.0, seed=11)
+    assert list(base_pluck) == list(default_pluck)
+    assert _goertzel_mag(list(shifted_pluck), 2850.0) > _goertzel_mag(list(base_pluck), 2850.0)
+
+    fast_decay = list(generate_string_pluck(110.0, 0.3, decay_rate=18.0, seed=2))
+    slow_decay = list(generate_string_pluck(110.0, 0.3, decay_rate=2.0, seed=2))
+    assert _rms(fast_decay[12_000:]) < _rms(slow_decay[12_000:]) * 0.2
+
+    freqs = (82.41, 110.0, 146.83, 196.0, 246.94, 329.63)
+    bar_default = generate_strum_bar(freqs, (0.05,), ("D",), duration_s=0.8, seed=4)
+    bar_explicit = generate_strum_bar(
+        freqs, (0.05,), ("D",), duration_s=0.8, pluck_dur_s=0.6, seed=4
+    )
+    assert list(bar_default) == list(bar_explicit)
+
+    pink = add_pink_noise(bar_default, 15.0, seed=3)
+    fft_pink = add_fft_pink_noise(bar_default, 15.0, seed=3)
+    assert len(pink) == len(bar_default) and len(fft_pink) == len(bar_default)
+    assert all(math.isfinite(x) and abs(x) <= 1.0 for x in pink)
+    assert all(math.isfinite(x) and abs(x) <= 1.0 for x in fft_pink)
+
+    clicks = generate_metronome_click_track((0.1, 0.6), duration_s=1.0)
+    assert len(clicks) == 48_000
+    assert max(abs(clicks[i]) for i in range(4_800, 5_376)) > 0.5
+    assert max(abs(clicks[i]) for i in range(10_000, 20_000)) == 0.0
+
+    wet_dense = generate_reverberant_bar(bar_default, 0.4, drr_db=3.0, mode="dense", seed=7)
+    wet_fdn = generate_reverberant_bar(bar_default, 0.4, drr_db=3.0, mode="fdn", seed=7)
+    assert len(wet_dense) == len(bar_default) and len(wet_fdn) == len(bar_default)
+    assert max(abs(x) for x in wet_dense) <= 0.96
+    assert max(abs(x) for x in wet_fdn) <= 0.96
+
+    cough = generate_cough_knock_burst(0.25, burst_start_s=0.05, burst_dur_s=0.08, seed=9)
+    speech = generate_speech_bleed_burst(0.3, seed=9)
+    assert max(abs(x) for x in cough) > 0.5
+    assert _rms(list(speech)) > 0.1
+
+    with pytest.raises(ValueError, match="mode"):
+        generate_reverberant_bar(bar_default, 0.5, mode="plate")
+    with pytest.raises(ValueError, match="Nyquist"):
+        generate_metronome_click_track((0.1,), freq_hz=25_000.0)
+    with pytest.raises(ValueError, match="Nyquist"):
+        generate_string_pluck(110.0, 0.1, buzz_tone_hz=25_000.0)

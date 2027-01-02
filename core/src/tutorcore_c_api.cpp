@@ -3,6 +3,11 @@
 #include <memory>
 
 #include "audio_capture_engine.hpp"
+#include "dsp_click_cancel.hpp"
+#include "dsp_features.hpp"
+#include "dsp_fft.hpp"
+#include "dsp_health_gate.hpp"
+#include "dsp_string_check.hpp"
 #include "instrument_profile.hpp"
 #include "loopback_estimator.hpp"
 #include "tuner_engine.hpp"
@@ -333,6 +338,161 @@ DHADAK_API dhadak_status_t DHADAK_CALL dhadak_tuner_evaluate(
 
 DHADAK_API const char* DHADAK_CALL dhadak_tuner_status_message(int32_t status) {
     return dhadak::tuner_status_message(status);
+}
+
+DHADAK_API size_t DHADAK_CALL dhadak_dsp_expected_hop_count(
+    size_t sample_count,
+    uint32_t hop_ms
+) {
+    return dhadak::dsp::expected_hop_count(sample_count, hop_ms);
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_extract_features(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    dhadak_hop_features_t* out_hops,
+    size_t max_hops,
+    size_t* out_hop_count
+) {
+    try {
+        return dhadak::dsp::extract_features_c(
+            samples, count, sample_rate_hz, hop_ms, out_hops, max_hops, out_hop_count
+        );
+    } catch (...) {
+        if (out_hop_count != nullptr) {
+            *out_hop_count = 0U;
+        }
+        if (out_hops != nullptr) {
+            for (size_t i = 0U; i < max_hops; ++i) {
+                out_hops[i] = dhadak_hop_features_t{};
+            }
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_detect_onsets(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    double* out_onset_ms,
+    size_t max_onsets,
+    size_t* out_onset_count
+) {
+    try {
+        return dhadak::dsp::detect_onsets_c(
+            samples, count, sample_rate_hz, hop_ms, out_onset_ms, max_onsets, out_onset_count
+        );
+    } catch (...) {
+        if (out_onset_count != nullptr) {
+            *out_onset_count = 0U;
+        }
+        if (out_onset_ms != nullptr) {
+            for (size_t i = 0U; i < max_onsets; ++i) {
+                out_onset_ms[i] = 0.0;
+            }
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_evaluate_bar_health(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    double tuning_offset_cents_max,
+    dhadak_bar_health_t* out_result
+) {
+    try {
+        return dhadak::dsp::evaluate_bar_health(
+            samples, count, sample_rate_hz, hop_ms, tuning_offset_cents_max, out_result
+        );
+    } catch (...) {
+        if (out_result != nullptr) {
+            *out_result = dhadak_bar_health_t{};
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_evaluate_slot_health(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    uint32_t hop_ms,
+    double slot_start_ms,
+    double slot_end_ms,
+    dhadak_slot_health_t* out_result
+) {
+    try {
+        return dhadak::dsp::evaluate_slot_health(
+            samples, count, sample_rate_hz, hop_ms, slot_start_ms, slot_end_ms, out_result
+        );
+    } catch (...) {
+        if (out_result != nullptr) {
+            *out_result = dhadak_slot_health_t{};
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_cancel_clicks(
+    const float* mic_samples,
+    size_t mic_count,
+    const float* ref_samples,
+    size_t ref_count,
+    uint32_t sample_rate_hz,
+    int32_t delay_samples,
+    float* out_samples,
+    dhadak_click_cancel_stats_t* out_stats
+) {
+    try {
+        return dhadak::dsp::cancel_clicks(
+            mic_samples, mic_count, ref_samples, ref_count, sample_rate_hz, delay_samples,
+            out_samples, out_stats
+        );
+    } catch (...) {
+        if (out_stats != nullptr) {
+            *out_stats = dhadak_click_cancel_stats_t{};
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API dhadak_status_t DHADAK_CALL dhadak_dsp_check_string(
+    const float* samples,
+    size_t count,
+    uint32_t sample_rate_hz,
+    const dhadak_instrument_profile_t* profile,
+    int32_t target_string_index,
+    dhadak_string_check_result_t* out_result
+) {
+    try {
+        return dhadak::dsp::check_string(
+            samples, count, sample_rate_hz, profile, target_string_index, out_result
+        );
+    } catch (...) {
+        if (out_result != nullptr) {
+            *out_result = dhadak_string_check_result_t{};
+        }
+        return DHADAK_STATUS_INTERNAL_ERROR;
+    }
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_abstain_reason_message(int32_t reason) {
+    return dhadak::dsp::abstain_reason_message(reason);
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_slot_abstain_reason_message(int32_t reason) {
+    return dhadak::dsp::slot_abstain_reason_message(reason);
+}
+
+DHADAK_API const char* DHADAK_CALL dhadak_articulation_message(int32_t articulation) {
+    return dhadak::dsp::articulation_message(articulation);
 }
 
 }  // extern "C"

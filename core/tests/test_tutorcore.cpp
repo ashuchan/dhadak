@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -16,6 +17,7 @@
 
 #include "audio_capture_engine.hpp"
 #include "dhadak/tutorcore.h"
+#include "dsp_fft.hpp"
 #include "instrument_profile.hpp"
 #include "spsc_ring_buffer.hpp"
 #include "tuner_engine.hpp"
@@ -1345,6 +1347,1011 @@ void test_tuner_noisy_low_strings_snr_regression() {
     CHECK(std::fabs(e2_err_sum / 10.0) <= 3.0);
 }
 
+// U3 C ABI size and field-offset guarantees (LP64 and LLP64, align 8).
+static_assert(sizeof(dhadak_hop_features_t) == 200U, "hop features must be 200 bytes");
+static_assert(offsetof(dhadak_hop_features_t, frame_index) == 0U);
+static_assert(offsetof(dhadak_hop_features_t, timestamp_ms) == 8U);
+static_assert(offsetof(dhadak_hop_features_t, rms_energy) == 16U);
+static_assert(offsetof(dhadak_hop_features_t, rms_dbfs) == 24U);
+static_assert(offsetof(dhadak_hop_features_t, peak_abs) == 32U);
+static_assert(offsetof(dhadak_hop_features_t, onset_strength) == 40U);
+static_assert(offsetof(dhadak_hop_features_t, spectral_flux) == 48U);
+static_assert(offsetof(dhadak_hop_features_t, spectral_centroid_hz) == 56U);
+static_assert(offsetof(dhadak_hop_features_t, spectral_tilt_db_oct) == 64U);
+static_assert(offsetof(dhadak_hop_features_t, harmonic_chroma) == 72U);
+static_assert(offsetof(dhadak_hop_features_t, decay_tau_ms_proxy) == 168U);
+static_assert(offsetof(dhadak_hop_features_t, rattle_energy_2_6khz) == 176U);
+static_assert(offsetof(dhadak_hop_features_t, snr_db_estimate) == 184U);
+static_assert(offsetof(dhadak_hop_features_t, is_clipped) == 192U);
+static_assert(offsetof(dhadak_hop_features_t, is_onset) == 196U);
+
+static_assert(sizeof(dhadak_bar_health_t) == 56U, "bar health must be 56 bytes");
+static_assert(offsetof(dhadak_bar_health_t, abstain_reason) == 0U);
+static_assert(offsetof(dhadak_bar_health_t, clipping_flag) == 4U);
+static_assert(offsetof(dhadak_bar_health_t, snr_db) == 8U);
+static_assert(offsetof(dhadak_bar_health_t, rms_dbfs) == 16U);
+static_assert(offsetof(dhadak_bar_health_t, peak_abs) == 24U);
+static_assert(offsetof(dhadak_bar_health_t, rt60_proxy_ms) == 32U);
+static_assert(offsetof(dhadak_bar_health_t, tuning_offset_cents_max) == 40U);
+static_assert(offsetof(dhadak_bar_health_t, confidence) == 48U);
+
+static_assert(sizeof(dhadak_slot_health_t) == 72U, "slot health must be 72 bytes");
+static_assert(offsetof(dhadak_slot_health_t, slot_abstain_reason) == 0U);
+static_assert(offsetof(dhadak_slot_health_t, hop_count) == 4U);
+static_assert(offsetof(dhadak_slot_health_t, slot_start_ms) == 8U);
+static_assert(offsetof(dhadak_slot_health_t, slot_end_ms) == 16U);
+static_assert(offsetof(dhadak_slot_health_t, rms_dbfs) == 24U);
+static_assert(offsetof(dhadak_slot_health_t, snr_db) == 32U);
+static_assert(offsetof(dhadak_slot_health_t, spectral_flatness) == 40U);
+static_assert(offsetof(dhadak_slot_health_t, speech_band_ratio) == 48U);
+static_assert(offsetof(dhadak_slot_health_t, chroma_stability) == 56U);
+static_assert(offsetof(dhadak_slot_health_t, confidence) == 64U);
+
+static_assert(sizeof(dhadak_click_cancel_stats_t) == 24U, "click cancel stats must be 24 bytes");
+static_assert(offsetof(dhadak_click_cancel_stats_t, ref_energy_active) == 0U);
+static_assert(offsetof(dhadak_click_cancel_stats_t, filter_applied) == 4U);
+static_assert(offsetof(dhadak_click_cancel_stats_t, estimated_delay_ms) == 8U);
+static_assert(offsetof(dhadak_click_cancel_stats_t, estimated_reduction_db) == 16U);
+
+static_assert(sizeof(dhadak_string_check_result_t) == 64U, "string check result must be 64 bytes");
+static_assert(offsetof(dhadak_string_check_result_t, classification) == 0U);
+static_assert(offsetof(dhadak_string_check_result_t, abstain_reason) == 4U);
+static_assert(offsetof(dhadak_string_check_result_t, expected_tau_ms) == 8U);
+static_assert(offsetof(dhadak_string_check_result_t, measured_tau_ms) == 16U);
+static_assert(offsetof(dhadak_string_check_result_t, decay_ratio) == 24U);
+static_assert(offsetof(dhadak_string_check_result_t, rattle_ratio_2_6khz) == 32U);
+static_assert(offsetof(dhadak_string_check_result_t, fundamental_salience) == 40U);
+static_assert(offsetof(dhadak_string_check_result_t, upper_harmonic_ratio) == 48U);
+static_assert(offsetof(dhadak_string_check_result_t, confidence) == 56U);
+
+double u3_next_uniform(uint32_t& state) {
+    state = state * 1664525U + 1013904223U;
+    return (static_cast<double>(state >> 8U) + 0.5) / static_cast<double>(0x01000000U);
+}
+
+std::vector<float> u3_make_white(size_t count, double amp, uint32_t seed) {
+    std::vector<float> out(count, 0.0F);
+    uint32_t st = seed;
+    for (size_t i = 0U; i < count; ++i) {
+        out[i] = static_cast<float>(std::clamp(amp * (2.0 * u3_next_uniform(st) - 1.0), -1.0, 1.0));
+    }
+    return out;
+}
+
+std::vector<float> u3_add_pink_noise(const std::vector<float>& input, double snr_db, uint32_t seed) {
+    double sq_sum = 0.0;
+    for (float s : input) {
+        sq_sum += static_cast<double>(s) * static_cast<double>(s);
+    }
+    const double sig_rms = std::sqrt(sq_sum / static_cast<double>(std::max<size_t>(1U, input.size())));
+    const double target_rms = (sig_rms > 0.0) ? (sig_rms / std::pow(10.0, snr_db / 20.0)) : 0.01;
+    std::vector<double> noise(input.size(), 0.0);
+    double b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0, b6 = 0.0;
+    uint32_t st = seed;
+    double n_sq = 0.0;
+    for (size_t i = 0U; i < input.size(); ++i) {
+        const double u1 = std::max(1e-12, u3_next_uniform(st));
+        const double u2 = u3_next_uniform(st);
+        const double w = std::sqrt(-2.0 * std::log(u1)) * std::cos(2.0 * 3.14159265358979323846 * u2);
+        b0 = 0.99886 * b0 + w * 0.0555179;
+        b1 = 0.99332 * b1 + w * 0.0750759;
+        b2 = 0.96900 * b2 + w * 0.1538520;
+        b3 = 0.86650 * b3 + w * 0.3104856;
+        b4 = 0.55000 * b4 + w * 0.5329522;
+        b5 = -0.7616 * b5 - w * 0.0168980;
+        const double p = b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362;
+        b6 = w * 0.115926;
+        noise[i] = p;
+        n_sq += p * p;
+    }
+    const double n_rms = std::sqrt(n_sq / static_cast<double>(std::max<size_t>(1U, noise.size())));
+    const double scale = (n_rms > 1e-12) ? (target_rms / n_rms) : 0.0;
+    std::vector<float> out(input.size(), 0.0F);
+    for (size_t i = 0U; i < input.size(); ++i) {
+        out[i] = static_cast<float>(std::clamp(static_cast<double>(input[i]) + noise[i] * scale, -1.0, 1.0));
+    }
+    return out;
+}
+
+std::vector<float> u3_make_strum_bar(
+    const std::vector<double>& freqs,
+    const std::vector<double>& beats_s,
+    double duration_s = 2.0,
+    double decay_rate = 3.0,
+    double pluck_dur_s = 0.6
+) {
+    const size_t n = static_cast<size_t>(std::llround(duration_s * 48000.0));
+    std::vector<float> bar(n, 0.0F);
+    const std::vector<double> weights = {1.0, 0.55, 0.30, 0.18, 0.10};
+    const double gain = 1.0 / static_cast<double>(freqs.size());
+    for (double bt : beats_s) {
+        const double dur = std::min(pluck_dur_s, std::max(0.1, duration_s - bt));
+        const size_t pn = static_cast<size_t>(std::llround(dur * 48000.0));
+        for (size_t s = 0U; s < freqs.size(); ++s) {
+            const auto pluck = make_pluck(freqs[s], pn, weights, decay_rate);
+            const size_t off = static_cast<size_t>(std::llround((bt + static_cast<double>(s) * 0.008) * 48000.0));
+            const size_t limit = std::min(n, off + pluck.size());
+            for (size_t i = off; i < limit; ++i) {
+                bar[i] += pluck[i - off] * static_cast<float>(gain);
+            }
+        }
+    }
+    return bar;
+}
+
+std::vector<float> u3_make_fdn_reverb(const std::vector<float>& dry, double rt60_s, double drr_db) {
+    const size_t delays[4] = {1399U, 1777U, 2063U, 2543U};
+    double gains[4]{};
+    std::vector<double> bufs[4];
+    size_t ptrs[4]{0U, 0U, 0U, 0U};
+    for (size_t ch = 0U; ch < 4U; ++ch) {
+        gains[ch] = std::pow(10.0, -3.0 * static_cast<double>(delays[ch]) / (rt60_s * 48000.0));
+        bufs[ch].assign(delays[ch], 0.0);
+    }
+    std::vector<double> wet(dry.size(), 0.0);
+    double dry_sq = 0.0;
+    double wet_sq = 0.0;
+    for (size_t i = 0U; i < dry.size(); ++i) {
+        const double x = static_cast<double>(dry[i]);
+        const double y0 = bufs[0][ptrs[0]];
+        const double y1 = bufs[1][ptrs[1]];
+        const double y2 = bufs[2][ptrs[2]];
+        const double y3 = bufs[3][ptrs[3]];
+        const double w = 0.25 * (y0 + y1 + y2 + y3);
+        wet[i] = w;
+        dry_sq += x * x;
+        wet_sq += w * w;
+        const double half_sum = 0.5 * (y0 + y1 + y2 + y3);
+        const double fb[4] = {y0 - half_sum, y1 - half_sum, y2 - half_sum, y3 - half_sum};
+        for (size_t ch = 0U; ch < 4U; ++ch) {
+            bufs[ch][ptrs[ch]] = x + gains[ch] * fb[ch];
+            ptrs[ch] = (ptrs[ch] + 1U) % delays[ch];
+        }
+    }
+    const double dry_rms = std::sqrt(dry_sq / static_cast<double>(dry.size()));
+    const double wet_rms = std::sqrt(wet_sq / static_cast<double>(dry.size()));
+    const double wg = (wet_rms > 1e-12) ? (dry_rms * std::pow(10.0, -drr_db / 20.0) / wet_rms) : 0.0;
+    std::vector<float> out(dry.size(), 0.0F);
+    double peak = 0.0;
+    for (size_t i = 0U; i < dry.size(); ++i) {
+        const double v = static_cast<double>(dry[i]) + wet[i] * wg;
+        peak = std::max(peak, std::fabs(v));
+        out[i] = static_cast<float>(v);
+    }
+    if (peak > 0.95) {
+        const float norm = static_cast<float>(0.95 / peak);
+        for (float& s : out) {
+            s *= norm;
+        }
+    }
+    return out;
+}
+
+std::vector<float> u3_make_clicks(const std::vector<double>& times_s, double dur_s, double click_dur_s = 0.012) {
+    const size_t n = static_cast<size_t>(std::llround(dur_s * 48000.0));
+    const size_t clen = static_cast<size_t>(std::llround(click_dur_s * 48000.0));
+    std::vector<float> out(n, 0.0F);
+    for (double t0 : times_s) {
+        const size_t off = static_cast<size_t>(std::llround(t0 * 48000.0));
+        for (size_t i = 0U; i < clen && off + i < n; ++i) {
+            const double dt = static_cast<double>(i) / 48000.0;
+            const double v = 0.85 * std::sin(2.0 * 3.14159265358979323846 * 1200.0 * dt) * std::exp(-dt / 0.003);
+            out[off + i] = static_cast<float>(std::clamp(static_cast<double>(out[off + i]) + v, -1.0, 1.0));
+        }
+    }
+    return out;
+}
+
+std::vector<float> u3_make_buzz_pluck(double freq_hz, size_t count, double buzz_hz, uint32_t seed) {
+    const std::vector<double> weights = {1.0, 0.55, 0.30, 0.18, 0.10};
+    const double sr = static_cast<double>(DHADAK_NATIVE_SAMPLE_RATE_HZ);
+    const double nyquist = sr * 0.5;
+    const size_t attack_len = static_cast<size_t>(0.004 * sr);
+    std::vector<float> sig(count, 0.0F);
+    uint32_t st = seed;
+    double peak = 0.0;
+    for (size_t i = 0U; i < count; ++i) {
+        const double t = static_cast<double>(i) / sr;
+        const double atk = std::min(1.0, static_cast<double>(i) / static_cast<double>(attack_len));
+        const double env = atk * std::exp(-4.0 * t);
+        double val = 0.0;
+        for (size_t h = 0U; h < weights.size(); ++h) {
+            const double hf = freq_hz * static_cast<double>(h + 1U);
+            if (hf >= nyquist) {
+                break;
+            }
+            val += weights[h] * std::sin(2.0 * 3.14159265358979323846 * hf * t);
+        }
+        const double rattle =
+            0.35 * std::sin(2.0 * 3.14159265358979323846 * buzz_hz * t + 0.3 * u3_next_uniform(st)) +
+            0.25 * std::sin(2.0 * 3.14159265358979323846 * 4190.0 * t + 0.3 * u3_next_uniform(st)) +
+            0.15 * (2.0 * u3_next_uniform(st) - 1.0);
+        const double s = (val + rattle * std::exp(-2.5 * t)) * env;
+        sig[i] = static_cast<float>(s);
+        peak = std::max(peak, std::fabs(s));
+    }
+    if (peak > 0.0) {
+        const float scale = static_cast<float>(0.85 / peak);
+        for (float& x : sig) {
+            x *= scale;
+        }
+    }
+    return sig;
+}
+
+void test_dsp_fft_helpers_and_guards() {
+    CHECK(!dhadak::dsp::is_valid_hop_ms(19U));
+    CHECK(dhadak::dsp::is_valid_hop_ms(20U));
+    CHECK(dhadak::dsp::is_valid_hop_ms(50U));
+    CHECK(!dhadak::dsp::is_valid_hop_ms(51U));
+    CHECK(dhadak_dsp_expected_hop_count(2047U, 20U) == 0U);
+    CHECK(dhadak_dsp_expected_hop_count(2048U, 19U) == 0U);
+    CHECK(dhadak_dsp_expected_hop_count(2048U, 20U) == 1U);
+    CHECK(dhadak_dsp_expected_hop_count(96000U, 20U) == 98U);
+    CHECK(dhadak_dsp_expected_hop_count(96000U, 25U) == 79U);
+
+    // Direct guard branches on flatness, Rayleigh SNR, and cosine similarity.
+    std::vector<double> tiny_pow(16U, 0.0);
+    std::vector<double> scratch(16U, 0.0);
+    CHECK(dhadak::dsp::compute_spectral_flatness(tiny_pow, 5U, 3U) == 0.0);
+    CHECK(dhadak::dsp::compute_spectral_flatness(tiny_pow, 0U, 16U) == 0.0);
+    CHECK(dhadak::dsp::compute_spectral_flatness(tiny_pow, 0U, 15U) == 0.0);
+    CHECK(dhadak::dsp::estimate_snr_db_rayleigh(tiny_pow, 5U, 3U, scratch) == 0.0);
+    CHECK(dhadak::dsp::estimate_snr_db_rayleigh(tiny_pow, 0U, 16U, scratch) == 0.0);
+    CHECK(dhadak::dsp::estimate_snr_db_rayleigh(tiny_pow, 0U, 15U, std::span<double>(scratch).first(4U)) == 0.0);
+    CHECK(dhadak::dsp::estimate_snr_db_rayleigh(tiny_pow, 0U, 15U, scratch) == 0.0);
+    tiny_pow[4] = 1.0;  // Single-bin pure spike -> median 0 -> est_noise <= floor -> 80 dB.
+    CHECK(dhadak::dsp::estimate_snr_db_rayleigh(tiny_pow, 0U, 15U, scratch) == 80.0);
+    std::fill(tiny_pow.begin(), tiny_pow.end(), 1.0);
+    CHECK(dhadak::dsp::estimate_snr_db_rayleigh(tiny_pow, 0U, 15U, scratch) == 0.0);
+    CHECK(std::fabs(dhadak::dsp::compute_spectral_flatness(tiny_pow, 0U, 15U) - 1.0) < 1e-9);
+
+    std::array<double, 4> even_vals{4.0, 1.0, 3.0, 2.0};
+    CHECK(std::fabs(dhadak::dsp::median_inplace(even_vals) - 2.5) < 1e-9);
+    std::array<double, 5> odd_vals{9.0, 1.0, 5.0, 3.0, 7.0};
+    CHECK(std::fabs(dhadak::dsp::median_inplace(odd_vals) - 5.0) < 1e-9);
+    CHECK(dhadak::dsp::median_inplace(std::span<double>{}) == 0.0);
+    CHECK(dhadak::dsp::q25_inplace(std::span<double>{}) == 0.0);
+    CHECK(dhadak::dsp::pct_idx_inplace(std::span<double>{}, 0.5) == 0.0);
+    {
+        double z_rms = 9.0;
+        double z_dbfs = 0.0;
+        double z_peak = 9.0;
+        bool z_clip = true;
+        dhadak::dsp::compute_slice_stats(nullptr, 0U, 0U, z_rms, z_dbfs, z_peak, z_clip);
+        CHECK(z_rms == 0.0 && z_dbfs == dhadak::dsp::kMinRmsDbfs && z_peak == 0.0 && !z_clip);
+    }
+
+    double zeros[DHADAK_DSP_CHROMA_BINS]{};
+    double ones[DHADAK_DSP_CHROMA_BINS]{};
+    for (double& x : ones) {
+        x = 1.0;
+    }
+    CHECK(dhadak::dsp::cosine_similarity_12(zeros, ones) == 0.0);
+    CHECK(std::fabs(dhadak::dsp::cosine_similarity_12(ones, ones) - 1.0) < 1e-9);
+
+    // Clipping: run length >= 4 triggers clip; run length 3 and isolated peak do not.
+    std::vector<float> clip_run(2048U, 0.0F);
+    clip_run[10] = 0.999F;
+    clip_run[11] = 0.999F;
+    clip_run[12] = 0.999F;
+    CHECK(!dhadak::dsp::is_slice_clipped(clip_run.data(), 0U, clip_run.size()));
+    clip_run[13] = 0.999F;
+    CHECK(dhadak::dsp::is_slice_clipped(clip_run.data(), 0U, clip_run.size()));
+    std::vector<float> single_peak(2048U, 0.1F);
+    single_peak[10] = 1.0F;
+    CHECK(!dhadak::dsp::is_slice_clipped(single_peak.data(), 0U, single_peak.size()));
+}
+
+void test_dsp_features_and_onsets() {
+    const std::vector<double> em_freqs = {82.41, 123.47, 164.81, 196.00, 246.94, 329.63};
+    const std::vector<double> beats = {0.20, 0.65, 1.10, 1.55};
+    const auto bar = u3_make_strum_bar(em_freqs, beats, 2.0, 3.0, 0.6);
+
+    const size_t n_hops = dhadak_dsp_expected_hop_count(bar.size(), 20U);
+    std::vector<dhadak_hop_features_t> hops(n_hops);
+    size_t out_count = 999U;
+    CHECK(dhadak_dsp_extract_features(bar.data(), bar.size(), 48000U, 20U, hops.data(), n_hops, &out_count) ==
+          DHADAK_STATUS_OK);
+    CHECK(out_count == n_hops);
+
+    bool saw_centroid = false;
+    bool saw_chroma = false;
+    bool saw_decay = false;
+    for (size_t i = 0U; i < out_count; ++i) {
+        CHECK(hops[i].frame_index == i);
+        CHECK(std::isfinite(hops[i].rms_dbfs) && std::isfinite(hops[i].spectral_tilt_db_oct));
+        if (hops[i].spectral_centroid_hz > 100.0) {
+            saw_centroid = true;
+        }
+        double c_sum = 0.0;
+        for (double c : hops[i].harmonic_chroma) {
+            c_sum += c;
+        }
+        if (c_sum > 0.99 && c_sum < 1.01) {
+            saw_chroma = true;
+        }
+        if (hops[i].decay_tau_ms_proxy > 0.0) {
+            saw_decay = true;
+        }
+    }
+    CHECK(saw_centroid && saw_chroma && saw_decay);
+
+    // 5-seed onset accuracy check across 5 distinct beat placements: hop=20 clean & 15 dB, hop=25 clean.
+    double mae_sum_20_clean = 0.0;
+    double mae_sum_20_noisy = 0.0;
+    double mae_sum_25_clean = 0.0;
+    std::vector<double> onsets(128U, 0.0);
+    for (uint32_t seed = 0U; seed < 5U; ++seed) {
+        const double shift_s = 0.004 * static_cast<double>(seed);
+        const std::vector<double> var_beats = {
+            beats[0] + shift_s, beats[1] + shift_s, beats[2] + shift_s, beats[3] + shift_s
+        };
+        const auto var_bar = u3_make_strum_bar(em_freqs, var_beats, 2.0, 3.0, 0.6);
+        size_t o_cnt = 0U;
+        CHECK(dhadak_dsp_detect_onsets(var_bar.data(), var_bar.size(), 48000U, 20U, onsets.data(), onsets.size(), &o_cnt) ==
+              DHADAK_STATUS_OK);
+        CHECK(o_cnt == 4U);
+        for (size_t b = 0U; b < 4U && b < o_cnt; ++b) {
+            mae_sum_20_clean += std::fabs(onsets[b] - var_beats[b] * 1000.0);
+        }
+
+        const auto noisy = add_white_noise(var_bar, 15.0, 900U + seed);
+        CHECK(dhadak_dsp_detect_onsets(noisy.data(), noisy.size(), 48000U, 20U, onsets.data(), onsets.size(), &o_cnt) ==
+              DHADAK_STATUS_OK);
+        CHECK(o_cnt == 4U);
+        for (size_t b = 0U; b < 4U && b < o_cnt; ++b) {
+            mae_sum_20_noisy += std::fabs(onsets[b] - var_beats[b] * 1000.0);
+        }
+
+        CHECK(dhadak_dsp_detect_onsets(var_bar.data(), var_bar.size(), 48000U, 25U, onsets.data(), onsets.size(), &o_cnt) ==
+              DHADAK_STATUS_OK);
+        CHECK(o_cnt == 4U);
+        for (size_t b = 0U; b < 4U && b < o_cnt; ++b) {
+            mae_sum_25_clean += std::fabs(onsets[b] - var_beats[b] * 1000.0);
+        }
+    }
+    CHECK((mae_sum_20_clean / 20.0) <= 25.0);
+    CHECK((mae_sum_20_noisy / 20.0) <= 25.0);
+    CHECK((mae_sum_25_clean / 20.0) <= 25.0);
+
+    // Regression guard for Blocker: valid hop_ms in [43, 50] has hop_samples > kWindowSize (2048).
+    // Trailing slice must clamp to count - start with zero heap over-read across all 4 entry points.
+    for (uint32_t big_hop_ms : {43U, 50U}) {
+        std::vector<float> zero_2048(2048U, 0.0F);
+        std::vector<dhadak_hop_features_t> z_hops(4U);
+        size_t z_cnt = 99U;
+        CHECK(dhadak_dsp_extract_features(zero_2048.data(), zero_2048.size(), 48000U, big_hop_ms,
+                                           z_hops.data(), z_hops.size(), &z_cnt) == DHADAK_STATUS_OK);
+        CHECK(z_cnt == 1U && z_hops[0].rms_energy == 0.0 && z_hops[0].peak_abs == 0.0 &&
+              z_hops[0].is_clipped == 0);
+        CHECK(dhadak_dsp_detect_onsets(zero_2048.data(), zero_2048.size(), 48000U, big_hop_ms,
+                                       onsets.data(), onsets.size(), &z_cnt) == DHADAK_STATUS_OK);
+        CHECK(z_cnt == 0U);
+        dhadak_bar_health_t z_bh{};
+        CHECK(dhadak_dsp_evaluate_bar_health(zero_2048.data(), zero_2048.size(), 48000U, big_hop_ms,
+                                             0.0, &z_bh) == DHADAK_STATUS_OK);
+        CHECK(z_bh.abstain_reason == DHADAK_ABSTAIN_SILENT);
+        dhadak_slot_health_t z_sh{};
+        CHECK(dhadak_dsp_evaluate_slot_health(zero_2048.data(), zero_2048.size(), 48000U, big_hop_ms,
+                                              0.0, 200.0, &z_sh) == DHADAK_STATUS_OK);
+        CHECK(z_sh.slot_abstain_reason == DHADAK_SLOT_ABSTAIN_LOW_CONFIDENCE);
+
+        std::vector<float> zero_tail(47800U, 0.0F);
+        const size_t t_cap = dhadak_dsp_expected_hop_count(zero_tail.size(), big_hop_ms);
+        std::vector<dhadak_hop_features_t> t_hops(t_cap);
+        CHECK(dhadak_dsp_extract_features(zero_tail.data(), zero_tail.size(), 48000U, big_hop_ms,
+                                           t_hops.data(), t_hops.size(), &z_cnt) == DHADAK_STATUS_OK);
+        CHECK(z_cnt == t_cap && t_hops.back().rms_energy == 0.0 && t_hops.back().peak_abs == 0.0 &&
+              t_hops.back().is_clipped == 0);
+        CHECK(dhadak_dsp_detect_onsets(zero_tail.data(), zero_tail.size(), 48000U, big_hop_ms,
+                                       onsets.data(), onsets.size(), &z_cnt) == DHADAK_STATUS_OK);
+        CHECK(dhadak_dsp_evaluate_bar_health(zero_tail.data(), zero_tail.size(), 48000U, big_hop_ms,
+                                             0.0, &z_bh) == DHADAK_STATUS_OK);
+        CHECK(dhadak_dsp_evaluate_slot_health(zero_tail.data(), zero_tail.size(), 48000U, big_hop_ms,
+                                              0.0, 1000.0, &z_sh) == DHADAK_STATUS_OK);
+    }
+
+    // Zero-length/short buffer returns OK with 0 hops/onsets; error paths zero outputs.
+    std::vector<float> short_buf(1024U, 0.0F);
+    out_count = 7U;
+    CHECK(dhadak_dsp_extract_features(short_buf.data(), short_buf.size(), 48000U, 20U, hops.data(), 0U, &out_count) ==
+          DHADAK_STATUS_OK);
+    CHECK(out_count == 0U);
+    out_count = 7U;
+    CHECK(dhadak_dsp_detect_onsets(short_buf.data(), short_buf.size(), 48000U, 20U, onsets.data(), 0U, &out_count) ==
+          DHADAK_STATUS_OK);
+    CHECK(out_count == 0U);
+
+    hops[0].frame_index = 42U;
+    out_count = 9U;
+    CHECK(dhadak_dsp_extract_features(bar.data(), bar.size(), 48000U, 20U, hops.data(), 2U, &out_count) ==
+          DHADAK_STATUS_BUFFER_FULL);
+    CHECK(out_count == 0U && hops[0].frame_index == 0U);
+    onsets[0] = 55.0;
+    out_count = 9U;
+    CHECK(dhadak_dsp_detect_onsets(bar.data(), bar.size(), 48000U, 20U, onsets.data(), 1U, &out_count) ==
+          DHADAK_STATUS_BUFFER_FULL);
+    CHECK(out_count == 0U && onsets[0] == 0.0);
+
+    CHECK(dhadak_dsp_extract_features(nullptr, bar.size(), 48000U, 20U, hops.data(), 2U, &out_count) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_extract_features(bar.data(), bar.size(), 48000U, 10U, hops.data(), 2U, &out_count) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_extract_features(bar.data(), bar.size(), 44100U, 20U, hops.data(), 2U, &out_count) ==
+          DHADAK_STATUS_UNSUPPORTED_SAMPLE_RATE);
+    CHECK(dhadak_dsp_extract_features(bar.data(), bar.size(), 48000U, 20U, nullptr, 2U, &out_count) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_detect_onsets(bar.data(), bar.size(), 48000U, 20U, nullptr, 2U, &out_count) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_detect_onsets(bar.data(), bar.size(), 48000U, 20U, onsets.data(), 2U, nullptr) ==
+          DHADAK_STATUS_INVALID_ARG);
+    auto nan_bar = bar;
+    nan_bar.back() = std::numeric_limits<float>::quiet_NaN();
+    CHECK(dhadak_dsp_extract_features(nan_bar.data(), nan_bar.size(), 48000U, 20U, hops.data(), n_hops, &out_count) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_detect_onsets(nan_bar.data(), nan_bar.size(), 48000U, 20U, onsets.data(), onsets.size(), &out_count) ==
+          DHADAK_STATUS_INVALID_ARG);
+}
+
+void test_dsp_bar_and_slot_health() {
+    const std::vector<double> em_freqs = {82.41, 123.47, 164.81, 196.00, 246.94, 329.63};
+    const std::vector<double> beats = {0.20, 0.65, 1.10, 1.55};
+    const auto dry_em = u3_make_strum_bar(em_freqs, beats, 2.0, 3.0, 0.6);
+
+    dhadak_bar_health_t bh{};
+    // Clean dry bar passes with NONE.
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_em.data(), dry_em.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_NONE && bh.confidence > 0.5 && bh.rt60_proxy_ms <= 450.0);
+
+    // Silent, clipping, low SNR (broadband white), pink dry (no false HIGH_REVERB), quiet gain=0.3.
+    std::vector<float> silence(48000U, 0.0F);
+    CHECK(dhadak_dsp_evaluate_bar_health(silence.data(), silence.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_SILENT);
+
+    auto clipped = dry_em;
+    for (float& s : clipped) {
+        s = std::clamp(s * 3.0F, -1.0F, 1.0F);
+    }
+    CHECK(dhadak_dsp_evaluate_bar_health(clipped.data(), clipped.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_CLIPPING && bh.clipping_flag == 1);
+
+    const auto noise_only = u3_make_white(48000U, 0.25, 1234U);
+    CHECK(dhadak_dsp_evaluate_bar_health(noise_only.data(), noise_only.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_LOW_SNR);
+
+    const auto noisy_guitar_5db = add_white_noise(dry_em, 5.0, 1235U);
+    CHECK(dhadak_dsp_evaluate_bar_health(noisy_guitar_5db.data(), noisy_guitar_5db.size(), 48000U,
+                                         20U, 0.0, &bh) == DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_LOW_SNR && bh.snr_db < 10.0);
+
+    const auto dry_pink = u3_add_pink_noise(dry_em, 15.0, 777U);
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_pink.data(), dry_pink.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_NONE);
+
+    auto quiet_em = dry_em;
+    for (float& s : quiet_em) {
+        s *= 0.3F;
+    }
+    CHECK(dhadak_dsp_evaluate_bar_health(quiet_em.data(), quiet_em.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_NONE);
+
+    // Dry 0.35 s room stays dry; long 1.6 s FDN triggers HIGH_REVERB.
+    const auto rm035 = u3_make_fdn_reverb(dry_em, 0.35, 3.0);
+    CHECK(dhadak_dsp_evaluate_bar_health(rm035.data(), rm035.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_NONE);
+
+    const auto wet16 = u3_make_fdn_reverb(dry_em, 1.6, 3.0);
+    CHECK(dhadak_dsp_evaluate_bar_health(wet16.data(), wet16.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_HIGH_REVERB && bh.rt60_proxy_ms > 650.0);
+
+    // Flat constant-amplitude sine exercises max_atk <= 1e-9 fail-closed-to-dry guard.
+    std::vector<float> flat_sine(48000U, 0.0F);
+    for (size_t i = 0U; i < flat_sine.size(); ++i) {
+        flat_sine[i] = static_cast<float>(0.4 * std::sin(2.0 * 3.14159265358979323846 * 220.0 * static_cast<double>(i) / 48000.0));
+    }
+    CHECK(dhadak_dsp_evaluate_bar_health(flat_sine.data(), flat_sine.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_NONE);
+
+    // DETUNED exact boundary: 20.0 -> NONE, 20.1 -> DETUNED.
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_em.data(), dry_em.size(), 48000U, 20U, 20.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_NONE);
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_em.data(), dry_em.size(), 48000U, 20U, 20.1, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_DETUNED);
+
+    // Band-limited / dithered 5 dB pink noise must stay LOW_SNR (no OLS fail-open); dry LP stays NONE.
+    auto butter4_lp = [](const std::vector<float>& src, double fc_hz) {
+        std::vector<double> buf(src.size(), 0.0);
+        for (size_t i = 0U; i < src.size(); ++i) {
+            buf[i] = static_cast<double>(src[i]);
+        }
+        const double w0 = 2.0 * 3.14159265358979323846 * fc_hz / 48000.0;
+        const double cw = std::cos(w0);
+        const double sw = std::sin(w0);
+        for (double q : {0.541196100146197, 1.3065629648763766}) {
+            const double alpha = sw / (2.0 * q);
+            const double a0 = 1.0 + alpha;
+            const double b0 = ((1.0 - cw) * 0.5) / a0;
+            const double b1 = (1.0 - cw) / a0;
+            const double b2 = b0;
+            const double a1 = (-2.0 * cw) / a0;
+            const double a2 = (1.0 - alpha) / a0;
+            double x1 = 0.0, x2 = 0.0, y1 = 0.0, y2 = 0.0;
+            for (double& x_ref : buf) {
+                const double x = x_ref;
+                const double y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+                x2 = x1;
+                x1 = x;
+                y2 = y1;
+                y1 = y;
+                x_ref = y;
+            }
+        }
+        std::vector<float> out(src.size(), 0.0F);
+        for (size_t i = 0U; i < src.size(); ++i) {
+            out[i] = static_cast<float>(buf[i]);
+        }
+        return out;
+    };
+    const auto dry_lp75 = butter4_lp(dry_em, 7500.0);
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_lp75.data(), dry_lp75.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_NONE);
+
+    const std::vector<float> zeros_em(dry_em.size(), 0.0F);
+    const auto lp_pink = butter4_lp(u3_add_pink_noise(zeros_em, 0.0, 888U), 7500.0);
+    double dry_sq = 0.0;
+    double n_sq = 0.0;
+    for (size_t i = 0U; i < dry_em.size(); ++i) {
+        dry_sq += static_cast<double>(dry_em[i]) * static_cast<double>(dry_em[i]);
+        n_sq += static_cast<double>(lp_pink[i]) * static_cast<double>(lp_pink[i]);
+    }
+    const double lp_gain =
+        (std::sqrt(dry_sq / static_cast<double>(dry_em.size())) / std::pow(10.0, 5.0 / 20.0)) /
+        std::max(1e-18, std::sqrt(n_sq / static_cast<double>(lp_pink.size())));
+    std::vector<float> lp_pink_5db(dry_em.size(), 0.0F);
+    std::vector<float> lp_pink_5db_dither(dry_em.size(), 0.0F);
+    uint32_t dither_st = 999U;
+    for (size_t i = 0U; i < dry_em.size(); ++i) {
+        const double v = static_cast<double>(dry_em[i]) + static_cast<double>(lp_pink[i]) * lp_gain;
+        lp_pink_5db[i] = static_cast<float>(std::clamp(v, -1.0, 1.0));
+        const double d = (2.0 * u3_next_uniform(dither_st) - 1.0) * 1e-7;
+        lp_pink_5db_dither[i] = static_cast<float>(std::clamp(v + d, -1.0, 1.0));
+    }
+    CHECK(dhadak_dsp_evaluate_bar_health(lp_pink_5db.data(), lp_pink_5db.size(), 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_LOW_SNR && bh.snr_db < 10.0);
+    CHECK(dhadak_dsp_evaluate_bar_health(lp_pink_5db_dither.data(), lp_pink_5db_dither.size(),
+                                         48000U, 20U, 0.0, &bh) == DHADAK_STATUS_OK);
+    CHECK(bh.abstain_reason == DHADAK_ABSTAIN_LOW_SNR && bh.snr_db < 10.0);
+
+    // Bar health invalid args zero output.
+    bh.abstain_reason = DHADAK_ABSTAIN_DETUNED;
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_em.data(), dry_em.size(), 48000U, 20U, -1.0, &bh) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(bh.abstain_reason == 0);
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_em.data(), dry_em.size(), 48000U, 20U,
+                                         std::numeric_limits<double>::quiet_NaN(), &bh) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_em.data(), dry_em.size(), 48000U, 15U, 0.0, &bh) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_em.data(), 1000U, 48000U, 20U, 0.0, &bh) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_evaluate_bar_health(dry_em.data(), dry_em.size(), 48000U, 20U, 0.0, nullptr) ==
+          DHADAK_STATUS_INVALID_ARG);
+
+    // Slot health: clean guitar, silent slot, out-of-range empty slot, broadband cough burst, speech bleed, low SNR.
+    dhadak_slot_health_t sh{};
+    CHECK(dhadak_dsp_evaluate_slot_health(dry_em.data(), dry_em.size(), 48000U, 20U, 200.0, 600.0, &sh) ==
+          DHADAK_STATUS_OK);
+    CHECK(sh.slot_abstain_reason == DHADAK_SLOT_ABSTAIN_NONE && sh.confidence > 0.4);
+
+    CHECK(dhadak_dsp_evaluate_slot_health(silence.data(), silence.size(), 48000U, 20U, 100.0, 400.0, &sh) ==
+          DHADAK_STATUS_OK);
+    CHECK(sh.slot_abstain_reason == DHADAK_SLOT_ABSTAIN_LOW_CONFIDENCE && sh.hop_count > 0U);
+
+    CHECK(dhadak_dsp_evaluate_slot_health(dry_em.data(), dry_em.size(), 48000U, 20U, 5000.0, 5500.0, &sh) ==
+          DHADAK_STATUS_OK);
+    CHECK(sh.slot_abstain_reason == DHADAK_SLOT_ABSTAIN_LOW_CONFIDENCE && sh.hop_count == 0U);
+
+    auto with_cough = dry_em;
+    const auto cough = u3_make_white(3840U, 0.7, 321U);  // 80 ms broadband burst
+    for (size_t i = 0U; i < cough.size(); ++i) {
+        with_cough[52800U + i] = std::clamp(with_cough[52800U + i] + cough[i], -1.0F, 1.0F);
+    }
+    CHECK(dhadak_dsp_evaluate_slot_health(with_cough.data(), with_cough.size(), 48000U, 20U, 1050.0, 1450.0, &sh) ==
+          DHADAK_STATUS_OK);
+    CHECK(sh.slot_abstain_reason == DHADAK_SLOT_ABSTAIN_TRANSIENT_NOISE);
+
+    std::vector<float> speech(24000U, 0.0F);
+    double ph = 0.0;
+    for (size_t i = 0U; i < speech.size(); ++i) {
+        const double t = static_cast<double>(i) / 48000.0;
+        const double f0 = 260.0 + 95.0 * std::sin(2.0 * 3.14159265358979323846 * 3.5 * t);
+        ph += 2.0 * 3.14159265358979323846 * f0 / 48000.0;
+        const double env = 0.55 + 0.45 * std::sin(2.0 * 3.14159265358979323846 * 4.2 * t + 0.4);
+        const double v = (std::sin(2.0 * ph) + 0.8 * std::sin(3.0 * ph) + 0.6 * std::sin(4.0 * ph) + 0.4 * std::sin(5.0 * ph)) / 2.8;
+        speech[i] = static_cast<float>(0.45 * env * v);
+    }
+    CHECK(dhadak_dsp_evaluate_slot_health(speech.data(), speech.size(), 48000U, 20U, 50.0, 450.0, &sh) ==
+          DHADAK_STATUS_OK);
+    CHECK(sh.slot_abstain_reason == DHADAK_SLOT_ABSTAIN_SPEECH_BLEED);
+
+    // Slot health invalid args.
+    CHECK(dhadak_dsp_evaluate_slot_health(dry_em.data(), dry_em.size(), 48000U, 20U, 300.0, 200.0, &sh) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_evaluate_slot_health(dry_em.data(), dry_em.size(), 48000U, 20U, -1.0, 200.0, &sh) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_evaluate_slot_health(dry_em.data(), dry_em.size(), 48000U, 99U, 0.0, 200.0, &sh) ==
+          DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_evaluate_slot_health(dry_em.data(), dry_em.size(), 48000U, 20U, 0.0, 200.0, nullptr) ==
+          DHADAK_STATUS_INVALID_ARG);
+
+    // Message helpers including out-of-range codes.
+    for (int32_t i = 0; i <= 9; ++i) {
+        CHECK(std::strlen(dhadak_abstain_reason_message(i)) > 0U);
+    }
+    CHECK(std::strcmp(dhadak_abstain_reason_message(99), "unknown abstain reason") == 0);
+    for (int32_t i = 0; i <= 3; ++i) {
+        CHECK(std::strlen(dhadak_slot_abstain_reason_message(i)) > 0U);
+    }
+    CHECK(std::strcmp(dhadak_slot_abstain_reason_message(-1), "unknown slot abstain reason") == 0);
+    for (int32_t i = 0; i <= 3; ++i) {
+        CHECK(std::strlen(dhadak_articulation_message(i)) > 0U);
+    }
+    CHECK(std::strcmp(dhadak_articulation_message(42), "unknown articulation") == 0);
+}
+
+void test_dsp_click_cancel() {
+    const std::vector<double> em_freqs = {82.41, 123.47, 164.81, 196.00, 246.94, 329.63};
+    const auto guitar = u3_make_strum_bar(em_freqs, {0.20, 0.70, 1.20, 1.70}, 2.2, 3.0, 0.6);
+    const auto ref4 = u3_make_clicks({0.10, 0.60, 1.10, 1.60}, 2.2);
+    constexpr size_t kDelay = 1200U;  // 25 ms
+    std::vector<float> mic4 = guitar;
+    for (size_t i = kDelay; i < mic4.size(); ++i) {
+        mic4[i] = static_cast<float>(std::clamp(static_cast<double>(mic4[i]) + 0.55 * ref4[i - kDelay], -1.0, 1.0));
+    }
+
+    auto click_residual_reduction_db = [&](const std::vector<float>& canceled) -> double {
+        double e_before = 0.0;
+        double e_after = 0.0;
+        for (double t0 : {0.10, 0.60, 1.10, 1.60}) {
+            const size_t s = static_cast<size_t>(std::llround(t0 * 48000.0)) + kDelay;
+            for (size_t i = s; i < s + 576U && i < guitar.size(); ++i) {
+                const double db = static_cast<double>(mic4[i]) - static_cast<double>(guitar[i]);
+                const double da = static_cast<double>(canceled[i]) - static_cast<double>(guitar[i]);
+                e_before += db * db;
+                e_after += da * da;
+            }
+        }
+        return 10.0 * std::log10(e_before / std::max(1e-18, e_after));
+    };
+
+    std::vector<float> out(mic4.size(), 0.0F);
+    dhadak_click_cancel_stats_t stats{};
+    // Auto-align 4-click cancellation achieves >= 15 dB true click residual reduction
+    // (total E_mic/E_out includes preserved overlapping guitar energy).
+    CHECK(dhadak_dsp_cancel_clicks(mic4.data(), mic4.size(), ref4.data(), ref4.size(), 48000U, -1, out.data(), &stats) ==
+          DHADAK_STATUS_OK);
+    CHECK(stats.ref_energy_active == 1 && stats.filter_applied == 1);
+    CHECK(stats.estimated_reduction_db > 0.0);
+    CHECK(click_residual_reduction_db(out) >= 15.0);
+    CHECK(std::fabs(stats.estimated_delay_ms - 25.0) <= 1.0);
+
+    // Explicit delay + in-place (out == mic) allowed and produces matching cancellation.
+    auto inplace = mic4;
+    dhadak_click_cancel_stats_t stats_ip{};
+    CHECK(dhadak_dsp_cancel_clicks(inplace.data(), inplace.size(), ref4.data(), ref4.size(), 48000U,
+                                   static_cast<int32_t>(kDelay), inplace.data(), &stats_ip) == DHADAK_STATUS_OK);
+    CHECK(stats_ip.filter_applied == 1 && stats_ip.estimated_reduction_db > 0.0);
+    CHECK(click_residual_reduction_db(inplace) >= 15.0);
+
+    // Classical nylon E2 decay preservation across active overlapping 120 BPM click windows
+    // (500 ms period stays clear of the 300 ms auto-align loopback search window).
+    dhadak_instrument_profile_t nylon{};
+    CHECK(dhadak_instrument_profile_get_seed("guitar_classical_nylon", &nylon) == DHADAK_STATUS_OK);
+    const std::vector<double> clean_w_ny = {1.0, 0.55, 0.30, 0.18, 0.10};
+    const auto nylon_e2 = make_pluck(midi_freq_ref(40), 105600U, clean_w_ny, 0.9);
+    const std::vector<double> ny_clicks = {0.10, 0.60, 1.10, 1.60};
+    const auto ny_ref = u3_make_clicks(ny_clicks, 2.2);
+    std::vector<float> ny_mic = nylon_e2;
+    for (size_t i = kDelay; i < ny_mic.size(); ++i) {
+        ny_mic[i] = static_cast<float>(
+            std::clamp(static_cast<double>(ny_mic[i]) + 0.5 * ny_ref[i - kDelay], -1.0, 1.0)
+        );
+    }
+    std::vector<float> ny_out(ny_mic.size(), 0.0F);
+    dhadak_click_cancel_stats_t ny_stats{};
+    CHECK(dhadak_dsp_cancel_clicks(ny_mic.data(), ny_mic.size(), ny_ref.data(), ny_ref.size(),
+                                   48000U, -1, ny_out.data(), &ny_stats) == DHADAK_STATUS_OK);
+    CHECK(ny_stats.filter_applied == 1);
+    double ny_eb = 0.0;
+    double ny_ea = 0.0;
+    for (double t0 : ny_clicks) {
+        const size_t s = static_cast<size_t>(std::llround(t0 * 48000.0)) + kDelay;
+        double g_sq = 0.0;
+        double o_sq = 0.0;
+        size_t w_n = 0U;
+        for (size_t i = s; i < s + 576U && i < nylon_e2.size(); ++i) {
+            const double db = static_cast<double>(ny_mic[i]) - static_cast<double>(nylon_e2[i]);
+            const double da = static_cast<double>(ny_out[i]) - static_cast<double>(nylon_e2[i]);
+            ny_eb += db * db;
+            ny_ea += da * da;
+            g_sq += static_cast<double>(nylon_e2[i]) * static_cast<double>(nylon_e2[i]);
+            o_sq += static_cast<double>(ny_out[i]) * static_cast<double>(ny_out[i]);
+            ++w_n;
+        }
+        const double g_rms = std::sqrt(g_sq / static_cast<double>(std::max<size_t>(1U, w_n)));
+        const double o_rms = std::sqrt(o_sq / static_cast<double>(std::max<size_t>(1U, w_n)));
+        CHECK(std::fabs(20.0 * std::log10(std::max(1e-12, o_rms) / std::max(1e-12, g_rms))) < 0.5);
+    }
+    CHECK(10.0 * std::log10(ny_eb / std::max(1e-18, ny_ea)) >= 15.0);
+    dhadak_string_check_result_t ny_clean_chk{};
+    dhadak_string_check_result_t ny_cancel_chk{};
+    CHECK(dhadak_dsp_check_string(nylon_e2.data(), nylon_e2.size(), 48000U, &nylon, 0U,
+                                  &ny_clean_chk) == DHADAK_STATUS_OK);
+    CHECK(dhadak_dsp_check_string(ny_out.data(), ny_out.size(), 48000U, &nylon, 0U,
+                                  &ny_cancel_chk) == DHADAK_STATUS_OK);
+    CHECK(ny_clean_chk.classification == DHADAK_ARTICULATION_CLEAN &&
+          ny_cancel_chk.classification == DHADAK_ARTICULATION_CLEAN);
+    CHECK(std::fabs(ny_cancel_chk.measured_tau_ms - ny_clean_chk.measured_tau_ms) /
+              ny_clean_chk.measured_tau_ms < 0.05);
+
+    // 1-click (M=622) passes CV and cancels; silence/uncorrelated ref/short M<=192/impulse M=193 pass through.
+    const auto ref1 = u3_make_clicks({0.10}, 1.0);
+    std::vector<float> mic1(ref1.size(), 0.0F);
+    for (size_t i = 480U; i < mic1.size(); ++i) {
+        mic1[i] = 0.5F * ref1[i - 480U];
+    }
+    std::vector<float> out1(mic1.size(), 0.0F);
+    CHECK(dhadak_dsp_cancel_clicks(mic1.data(), mic1.size(), ref1.data(), ref1.size(), 48000U, 480, out1.data(), &stats) ==
+          DHADAK_STATUS_OK);
+    CHECK(stats.filter_applied == 1 && stats.estimated_reduction_db >= 15.0);
+
+    // Silent ref -> ref_energy_active == 0, passthrough.
+    std::vector<float> silent_ref(2048U, 0.0F);
+    std::vector<float> small_mic(2048U, 0.1F);
+    std::vector<float> small_out(2048U, 0.0F);
+    CHECK(dhadak_dsp_cancel_clicks(small_mic.data(), small_mic.size(), silent_ref.data(), silent_ref.size(),
+                                   48000U, -1, small_out.data(), &stats) == DHADAK_STATUS_OK);
+    CHECK(stats.ref_energy_active == 0 && stats.filter_applied == 0 && small_out[0] == 0.1F);
+
+    // M <= 4*L (192 samples) and single impulse (M=193) fail closed.
+    std::vector<float> short_ref(2048U, 0.0F);
+    short_ref[100] = 0.8F;
+    CHECK(dhadak_dsp_cancel_clicks(small_mic.data(), small_mic.size(), short_ref.data(), short_ref.size(),
+                                   48000U, 0, small_out.data(), &stats) == DHADAK_STATUS_OK);
+    CHECK(stats.filter_applied == 0);
+
+    // Uncorrelated white ref vs guitar fails closed.
+    const auto white_ref = u3_make_white(guitar.size(), 0.3, 55U);
+    CHECK(dhadak_dsp_cancel_clicks(guitar.data(), guitar.size(), white_ref.data(), white_ref.size(),
+                                   48000U, 0, out.data(), &stats) == DHADAK_STATUS_OK);
+    CHECK(stats.filter_applied == 0);
+
+    // mic == ref read-only allowed and dense noise reference skips O(M*L^2) fitting.
+    std::vector<float> out_same(white_ref.size(), 0.0F);
+    CHECK(dhadak_dsp_cancel_clicks(white_ref.data(), white_ref.size(), white_ref.data(), white_ref.size(),
+                                   48000U, 0, out_same.data(), &stats) == DHADAK_STATUS_OK);
+    CHECK(stats.ref_energy_active == 1 && stats.filter_applied == 0 && out_same[0] == white_ref[0]);
+
+    // Overlap/aliasing rejections preserve input buffers and zero out_stats.
+    auto alias_buf = small_mic;
+    stats.filter_applied = 1;
+    CHECK(dhadak_dsp_cancel_clicks(alias_buf.data(), 100U, alias_buf.data(), 100U, 48000U, 0,
+                                   alias_buf.data(), &stats) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(stats.filter_applied == 0 && alias_buf[0] == 0.1F);
+    CHECK(dhadak_dsp_cancel_clicks(alias_buf.data(), 100U, short_ref.data(), 100U, 48000U, 0,
+                                   alias_buf.data() + 10U, &stats) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(alias_buf[10] == 0.1F);
+    auto ref_alias = short_ref;
+    CHECK(dhadak_dsp_cancel_clicks(alias_buf.data(), 100U, ref_alias.data(), 100U, 48000U, 0,
+                                   ref_alias.data() + 10U, &stats) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(ref_alias[10] == short_ref[10]);
+
+    // Invalid SR, delay_samples, mic_count=1 auto-align passthrough, NaN buffers.
+    CHECK(dhadak_dsp_cancel_clicks(small_mic.data(), 100U, short_ref.data(), 100U, 44100U, 0,
+                                   small_out.data(), &stats) == DHADAK_STATUS_UNSUPPORTED_SAMPLE_RATE);
+    CHECK(dhadak_dsp_cancel_clicks(small_mic.data(), 100U, short_ref.data(), 100U, 48000U, -2,
+                                   small_out.data(), &stats) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_cancel_clicks(small_mic.data(), 100U, short_ref.data(), 100U, 48000U, 100,
+                                   small_out.data(), &stats) == DHADAK_STATUS_INVALID_ARG);
+    float one_m = 0.5F;
+    float one_r = 0.5F;
+    float one_o = 0.0F;
+    CHECK(dhadak_dsp_cancel_clicks(&one_m, 1U, &one_r, 1U, 48000U, -1, &one_o, &stats) == DHADAK_STATUS_OK);
+    CHECK(stats.filter_applied == 0 && one_o == 0.5F);
+    auto nan_mic = small_mic;
+    nan_mic[5] = std::numeric_limits<float>::quiet_NaN();
+    CHECK(dhadak_dsp_cancel_clicks(nan_mic.data(), nan_mic.size(), short_ref.data(), short_ref.size(),
+                                   48000U, 0, small_out.data(), &stats) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(small_out[0] == 0.0F);
+    auto nan_ref = short_ref;
+    nan_ref[5] = std::numeric_limits<float>::infinity();
+    CHECK(dhadak_dsp_cancel_clicks(small_mic.data(), small_mic.size(), nan_ref.data(), nan_ref.size(),
+                                   48000U, 0, small_out.data(), &stats) == DHADAK_STATUS_INVALID_ARG);
+
+    // Narrow non-multiple-of-4 spike clicks (delay=1202) and 24 kHz Nyquist bursts (delay=1201).
+    std::vector<float> spike_ref(guitar.size(), 0.0F);
+    for (double t0 : {0.10, 0.45, 0.80, 1.15, 1.50}) {
+        spike_ref[static_cast<size_t>(std::llround(t0 * 48000.0))] = 0.85F;
+    }
+    std::vector<float> spike_mic = guitar;
+    for (size_t i = 1202U; i < spike_mic.size(); ++i) {
+        spike_mic[i] = static_cast<float>(
+            std::clamp(static_cast<double>(spike_mic[i]) + 0.55 * spike_ref[i - 1202U], -1.0, 1.0)
+        );
+    }
+    std::vector<float> spike_out(spike_mic.size(), 0.0F);
+    CHECK(dhadak_dsp_cancel_clicks(spike_mic.data(), spike_mic.size(), spike_ref.data(),
+                                   spike_ref.size(), 48000U, -1, spike_out.data(), &stats) ==
+          DHADAK_STATUS_OK);
+    CHECK(stats.filter_applied == 1);
+
+    std::vector<float> nyq_ref(guitar.size(), 0.0F);
+    for (double t0 : {0.10, 0.60, 1.10, 1.60}) {
+        const size_t base = static_cast<size_t>(std::llround(t0 * 48000.0));
+        for (size_t k = 0U; k < 16U; ++k) {
+            nyq_ref[base + k] = (k % 2U == 0U) ? 0.85F : -0.85F;
+        }
+    }
+    std::vector<float> nyq_mic = guitar;
+    for (size_t i = 1201U; i < nyq_mic.size(); ++i) {
+        nyq_mic[i] = static_cast<float>(
+            std::clamp(static_cast<double>(nyq_mic[i]) + 0.55 * nyq_ref[i - 1201U], -1.0, 1.0)
+        );
+    }
+    std::vector<float> nyq_out(nyq_mic.size(), 0.0F);
+    CHECK(dhadak_dsp_cancel_clicks(nyq_mic.data(), nyq_mic.size(), nyq_ref.data(), nyq_ref.size(),
+                                   48000U, -1, nyq_out.data(), &stats) == DHADAK_STATUS_OK);
+    CHECK(stats.filter_applied == 1);
+
+    // Quiet 4-click bleed (gain=0.15, delay=1200) with loud beat-0 1200 Hz distractor at lag=7200.
+    std::vector<float> dist_mic = guitar;
+    for (size_t i = kDelay; i < dist_mic.size(); ++i) {
+        dist_mic[i] = static_cast<float>(
+            std::clamp(static_cast<double>(dist_mic[i]) + 0.15 * ref4[i - kDelay], -1.0, 1.0)
+        );
+    }
+    const size_t dist_off = static_cast<size_t>(std::llround(0.10 * 48000.0)) + 7200U;
+    for (size_t k = 0U; k < 576U && dist_off + k < dist_mic.size(); ++k) {
+        const double dt = static_cast<double>(k) / 48000.0;
+        const double burst =
+            0.9 * std::sin(2.0 * 3.14159265358979323846 * 1200.0 * dt) * std::exp(-dt / 0.004);
+        dist_mic[dist_off + k] =
+            static_cast<float>(std::clamp(static_cast<double>(dist_mic[dist_off + k]) + burst, -1.0, 1.0));
+    }
+    std::vector<float> dist_out(dist_mic.size(), 0.0F);
+    CHECK(dhadak_dsp_cancel_clicks(dist_mic.data(), dist_mic.size(), ref4.data(), ref4.size(),
+                                   48000U, -1, dist_out.data(), &stats) == DHADAK_STATUS_OK);
+    CHECK(stats.filter_applied == 1 && std::fabs(stats.estimated_delay_ms - 25.0) <= 1.0);
+}
+
+void test_dsp_string_check() {
+    dhadak_instrument_profile_t guitar{};
+    dhadak_instrument_profile_t uke{};
+    CHECK(dhadak_instrument_profile_get_seed("guitar_steel_standard", &guitar) == DHADAK_STATUS_OK);
+    CHECK(dhadak_instrument_profile_get_seed("uke_concert_high_g_reentrant", &uke) == DHADAK_STATUS_OK);
+    constexpr size_t kLen = 19200U;  // 0.4 s
+    const std::vector<double> clean_w = {1.0, 0.55, 0.30, 0.18, 0.10};
+    const std::vector<double> miss_w = {0.05, 0.70, 0.55, 0.35, 0.20};
+
+    dhadak_string_check_result_t res{};
+    // Clean all 6 guitar strings + missing fundamental E2 + noisy clean 15 dB.
+    for (uint32_t i = 0U; i < 6U; ++i) {
+        const auto sig = make_pluck(midi_freq_ref(guitar.midi_tuning[i]), kLen, clean_w, 3.0);
+        CHECK(dhadak_dsp_check_string(sig.data(), sig.size(), 48000U, &guitar, i, &res) == DHADAK_STATUS_OK);
+        CHECK(res.classification == DHADAK_ARTICULATION_CLEAN && res.abstain_reason == DHADAK_ABSTAIN_NONE);
+        CHECK(res.confidence >= 0.5);
+    }
+    const auto miss_e2 = make_pluck(midi_freq_ref(40), kLen, miss_w, 3.0);
+    CHECK(dhadak_dsp_check_string(miss_e2.data(), miss_e2.size(), 48000U, &guitar, 0U, &res) == DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_CLEAN);
+    const auto noisy_e2 = add_white_noise(make_pluck(midi_freq_ref(40), kLen, clean_w, 3.0), 15.0, 42U);
+    CHECK(dhadak_dsp_check_string(noisy_e2.data(), noisy_e2.size(), 48000U, &guitar, 0U, &res) == DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_CLEAN);
+
+    // BUZZ across E2, A2, D3, G3, E4 (2730 Hz) + B3 (2850 Hz non-coincident) + uke G4.
+    for (uint32_t i : {0U, 1U, 2U, 3U, 5U}) {
+        const auto buzz = u3_make_buzz_pluck(midi_freq_ref(guitar.midi_tuning[i]), kLen, 2730.0, 100U + i);
+        CHECK(dhadak_dsp_check_string(buzz.data(), buzz.size(), 48000U, &guitar, i, &res) == DHADAK_STATUS_OK);
+        CHECK(res.classification == DHADAK_ARTICULATION_BUZZ && res.rattle_ratio_2_6khz >= 0.015);
+    }
+    // Auto-match (-1) recovers missing-fundamental E2 and non-coincident B3 buzz.
+    CHECK(dhadak_dsp_check_string(miss_e2.data(), miss_e2.size(), 48000U, &guitar, -1, &res) == DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_CLEAN && res.expected_tau_ms == guitar.decay_tau_ms[0]);
+    const auto b3_buzz = u3_make_buzz_pluck(midi_freq_ref(59), kLen, 2850.0, 200U);
+    CHECK(dhadak_dsp_check_string(b3_buzz.data(), b3_buzz.size(), 48000U, &guitar, 4, &res) == DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_BUZZ);
+    CHECK(dhadak_dsp_check_string(b3_buzz.data(), b3_buzz.size(), 48000U, &guitar, -1, &res) == DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_BUZZ && res.expected_tau_ms == guitar.decay_tau_ms[4]);
+    const auto uke_buzz = u3_make_buzz_pluck(midi_freq_ref(67), kLen, 2730.0, 300U);
+    CHECK(dhadak_dsp_check_string(uke_buzz.data(), uke_buzz.size(), 48000U, &uke, 0U, &res) == DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_BUZZ);
+
+    // DEAD string (fast decay, intermediate decay < 120 ms, and missing upper harmonics) + ABSTAIN.
+    const auto dead_e2 = make_pluck(midi_freq_ref(40), kLen, clean_w, 22.0);
+    CHECK(dhadak_dsp_check_string(dead_e2.data(), dead_e2.size(), 48000U, &guitar, 0U, &res) == DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_DEAD && res.confidence >= 0.5);
+
+    dhadak_instrument_profile_t nylon_sc{};
+    CHECK(dhadak_instrument_profile_get_seed("guitar_classical_nylon", &nylon_sc) == DHADAK_STATUS_OK);
+    const auto inter_dead = make_pluck(midi_freq_ref(40), kLen, clean_w, 10.0);
+    CHECK(dhadak_dsp_check_string(inter_dead.data(), inter_dead.size(), 48000U, &nylon_sc, 0U, &res) ==
+          DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_DEAD && res.decay_ratio >= 0.08 &&
+          res.decay_ratio < 0.25 && res.measured_tau_ms < 120.0);
+
+    std::vector<float> pure_f0(kLen, 0.0F);
+    for (size_t i = 0U; i < kLen; ++i) {
+        const double t = static_cast<double>(i) / 48000.0;
+        pure_f0[i] = static_cast<float>(0.7 * std::sin(2.0 * 3.14159265358979323846 * midi_freq_ref(40) * t) *
+                                        std::exp(-2.0 * t));
+    }
+    CHECK(dhadak_dsp_check_string(pure_f0.data(), pure_f0.size(), 48000U, &guitar, 0U, &res) ==
+          DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_DEAD && res.upper_harmonic_ratio < 0.04 &&
+          res.decay_ratio < 0.55);
+
+    auto check_abstain_zeroed = [&](dhadak_abstain_reason_t expected_reason) {
+        CHECK(res.classification == DHADAK_ARTICULATION_ABSTAIN);
+        CHECK(res.abstain_reason == expected_reason);
+        CHECK(res.expected_tau_ms == guitar.decay_tau_ms[0]);
+        CHECK(res.measured_tau_ms == 0.0 && res.decay_ratio == 0.0 && res.rattle_ratio_2_6khz == 0.0 &&
+              res.fundamental_salience == 0.0 && res.upper_harmonic_ratio == 0.0 && res.confidence == 0.0);
+    };
+    std::vector<float> sil(kLen, 0.0F);
+    CHECK(dhadak_dsp_check_string(sil.data(), sil.size(), 48000U, &guitar, 0U, &res) == DHADAK_STATUS_OK);
+    check_abstain_zeroed(DHADAK_ABSTAIN_SILENT);
+
+    std::vector<float> clip(kLen, 0.999F);
+    CHECK(dhadak_dsp_check_string(clip.data(), clip.size(), 48000U, &guitar, 0U, &res) == DHADAK_STATUS_OK);
+    check_abstain_zeroed(DHADAK_ABSTAIN_CLIPPING);
+
+    const auto noise = u3_make_white(kLen, 0.3, 888U);
+    CHECK(dhadak_dsp_check_string(noise.data(), noise.size(), 48000U, &guitar, 0U, &res) == DHADAK_STATUS_OK);
+    check_abstain_zeroed(DHADAK_ABSTAIN_LOW_SNR);
+
+    // Wrong-string / octave / harmonic pitches (E3, B3, E4, G#4, C#5) MUST ABSTAIN against E2 (0).
+    for (int wrong_midi : {52, 59, 64, 68, 73}) {
+        const auto wrong_pitch = make_pluck(midi_freq_ref(wrong_midi), kLen, clean_w, 3.0);
+        CHECK(dhadak_dsp_check_string(wrong_pitch.data(), wrong_pitch.size(), 48000U, &guitar, 0, &res) ==
+              DHADAK_STATUS_OK);
+        check_abstain_zeroed(DHADAK_ABSTAIN_LOW_CONFIDENCE);
+    }
+
+    // Subnormal decay_tau_ms overflows decay_ratio -> fail closed to ABSTAIN/LOW_CONFIDENCE.
+    dhadak_instrument_profile_t subnormal_prof = guitar;
+    subnormal_prof.decay_tau_ms[0] = 1e-320;
+    const auto clean_e2_sub = make_pluck(midi_freq_ref(40), kLen, clean_w, 3.0);
+    CHECK(dhadak_dsp_check_string(clean_e2_sub.data(), clean_e2_sub.size(), 48000U,
+                                  &subnormal_prof, 0U, &res) == DHADAK_STATUS_OK);
+    CHECK(res.classification == DHADAK_ARTICULATION_ABSTAIN &&
+          res.abstain_reason == DHADAK_ABSTAIN_LOW_CONFIDENCE &&
+          res.expected_tau_ms == subnormal_prof.decay_tau_ms[0] && res.measured_tau_ms == 0.0 &&
+          res.confidence == 0.0);
+
+    // Invalid args.
+    CHECK(dhadak_dsp_check_string(sil.data(), sil.size(), 48000U, &guitar, 0, nullptr) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_check_string(sil.data(), sil.size(), 48000U, nullptr, 0, &res) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_check_string(sil.data(), sil.size(), 48000U, &guitar, -2, &res) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_check_string(sil.data(), sil.size(), 48000U, &guitar, 6, &res) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_check_string(sil.data(), 5999U, 48000U, &guitar, 0U, &res) == DHADAK_STATUS_INVALID_ARG);
+    CHECK(dhadak_dsp_check_string(sil.data(), sil.size(), 44100U, &guitar, 0U, &res) ==
+          DHADAK_STATUS_UNSUPPORTED_SAMPLE_RATE);
+}
+
 }  // namespace
 
 int main() {
@@ -1359,6 +2366,11 @@ int main() {
     test_tuner_strings_missing_fundamental_and_capo();
     test_tuner_classification_and_fail_closed();
     test_tuner_noisy_low_strings_snr_regression();
+    test_dsp_fft_helpers_and_guards();
+    test_dsp_features_and_onsets();
+    test_dsp_bar_and_slot_health();
+    test_dsp_click_cancel();
+    test_dsp_string_check();
     if (g_failures > 0) {
         std::cerr << "tutorcore_tests FAILED with " << g_failures << " failure(s).\n";
         return 1;

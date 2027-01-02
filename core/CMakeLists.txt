@@ -18,6 +18,11 @@ add_library(tutorcore SHARED
     src/audio_capture_engine.cpp
     src/instrument_profile.cpp
     src/tuner_engine.cpp
+    src/dsp_fft.cpp
+    src/dsp_features.cpp
+    src/dsp_health_gate.cpp
+    src/dsp_click_cancel.cpp
+    src/dsp_string_check.cpp
     src/tutorcore_c_api.cpp
 )
 
@@ -43,6 +48,7 @@ endif()
 
 add_executable(tutorcore_tests
     tests/test_tutorcore.cpp
+    src/dsp_fft.cpp
 )
 
 target_link_libraries(tutorcore_tests
