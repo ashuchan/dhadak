@@ -309,8 +309,14 @@ std::vector<DetectedOnset> detect_bar_onsets_ms(
             if (!audible) {
                 continue;
             }
+            // Reject low-novelty spectral-flux bumps caused by decaying/released chord tails
+            // (falling RMS) unless the flux peak is strong enough to signal a real re-attack.
+            const bool flux_not_decay =
+                (hop.spectral_flux >= 0.35 * max_flux) ||
+                (hop.rms_dbfs >= hops[t - 1U].rms_dbfs - 0.5);
             const bool flux_peak = (hop.spectral_flux > flux_thr) &&
-                                   (hop.spectral_flux >= hops[t - 1U].spectral_flux);
+                                   (hop.spectral_flux >= hops[t - 1U].spectral_flux) &&
+                                   flux_not_decay;
             const bool u3_onset = (hop.is_onset != 0);
             if (!flux_peak && !u3_onset) {
                 continue;

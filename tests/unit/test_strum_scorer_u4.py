@@ -84,6 +84,7 @@ def _make_bar_audio(
     capo_fret: int = 0,
     gains: list[float] | None = None,
     spread_s: float = 0.008,
+    fade_out_s: float = 0.0,
     pluck_dur_s: float = 0.55,
     omitted_strings: tuple[int, ...] = (),
     stray_open_strings: tuple[int, ...] = (),
@@ -103,6 +104,7 @@ def _make_bar_audio(
             duration_s=duration_s,
             pluck_dur_s=pluck_dur_s,
             spread_s=spread_s,
+            fade_out_s=fade_out_s,
             gain=gain,
             omitted_strings=omitted_strings,
             stray_open_strings=stray_open_strings,
@@ -261,6 +263,105 @@ def test_open_chords_clean_and_direction(chord_name: str) -> None:
     parsed = validate_telemetry_json(payload)
     assert len(parsed) == 20
     assert len(parsed["stroke_events"][0]) == 11
+
+
+@pytest.mark.unit
+def test_g_alt_voicing_clean_down_and_up() -> None:
+    guitar = get_seed_profile("guitar_steel_standard")
+    g_dual = OPEN_GUITAR_CHORD_VOICINGS["G"]
+    g_alt_frets = g_dual.valid_voicings[1]
+    assert g_alt_frets == (3, 2, 0, 0, 3, 3)
+    g_alt_only = ChordVoicing(g_dual.pitch_class_mask, (g_alt_frets,))
+    buf = _make_bar_audio(g_alt_frets, [0.0, 0.5], ["D", "U"], duration_s=1.2, pluck_dur_s=0.35)
+    for chord in (g_dual, g_alt_only):
+        req = StrumBarRequest(
+            exercise_id="g_alt_clean",
+            bar_index=0,
+            meter_num=4,
+            meter_den=4,
+            target_bpm=120.0,
+            bar_start_ms=0.0,
+            bar_duration_ms=1000.0,
+            expected_slots=_slots(chord, [0.0, 1.0], [StrokeLabel.DOWN, StrokeLabel.UP]),
+        )
+        frame = score_strum_bar(buf, guitar, req)
+        assert frame.abstain_reason == AbstainReason.NONE
+        assert len(frame.stroke_events) == 2
+        assert [ev.detected for ev in frame.stroke_events] == [StrokeLabel.DOWN, StrokeLabel.UP]
+        assert all(ev.articulation == StrokeArticulation.CLEAN for ev in frame.stroke_events)
+        assert all(ev.strings_missing == () for ev in frame.stroke_events)
+        assert all(ev.extra_open_strings == () for ev in frame.stroke_events)
+
+
+@pytest.mark.unit
+def test_sixteenth_note_straight_swung_and_natural_tails() -> None:
+    guitar = get_seed_profile("guitar_steel_standard")
+    em = OPEN_GUITAR_CHORD_VOICINGS["Em"]
+    beats = [0.0, 0.25, 0.5, 0.75]
+    expected_dirs = [StrokeLabel.DOWN, StrokeLabel.UP, StrokeLabel.DOWN, StrokeLabel.UP]
+
+    # Dry 120 BPM straight & swung 16th-note bars with natural 0.45 s ringing tails must not
+    # trigger false-positive HIGH_REVERB or phantom release onsets.
+    for ex_id, swing in (("s16_120_ring", 0.50), ("sw16_120_ring", 0.67)):
+        beat_s = 60.0 / 120.0
+        times_s = [0.0, 0.5 * swing * beat_s, 0.5 * beat_s, (0.5 + 0.5 * swing) * beat_s]
+        buf = _make_bar_audio(
+            em.valid_voicings[0],
+            times_s,
+            ["D", "U", "D", "U"],
+            duration_s=2.2,
+            pluck_dur_s=0.45,
+        )
+        req = StrumBarRequest(
+            exercise_id=ex_id,
+            bar_index=0,
+            meter_num=4,
+            meter_den=4,
+            target_bpm=120.0,
+            swing_ratio=swing,
+            bar_start_ms=0.0,
+            bar_duration_ms=2000.0,
+            expected_slots=_slots(em, beats, expected_dirs, subdiv=Subdivision.SIXTEENTH),
+        )
+        frame = score_strum_bar(buf, guitar, req)
+        assert frame.abstain_reason == AbstainReason.NONE
+        assert frame.rt60_proxy_ms <= 450.0
+        assert len(frame.stroke_events) == 4
+        assert all(abs(ev.onset_err_ms) <= 30.0 for ev in frame.stroke_events)
+
+    # Short-pluck straight & swung 16th-note bars with 10 ms release fade achieve exact 4 events,
+    # exact D/U/D/U directions, and tight timing alignment.
+    for ex_id, bpm, swing, pluck_dur_s, max_err_ms in (
+        ("s16_120_fade", 120.0, 0.50, 0.075, 20.0),
+        ("sw16_120_fade", 120.0, 0.67, 0.075, 20.0),
+        ("s16_80_fade", 80.0, 0.50, 0.16, 30.0),
+    ):
+        beat_s = 60.0 / bpm
+        times_s = [0.0, 0.5 * swing * beat_s, 0.5 * beat_s, (0.5 + 0.5 * swing) * beat_s]
+        buf = _make_bar_audio(
+            em.valid_voicings[0],
+            times_s,
+            ["D", "U", "D", "U"],
+            duration_s=2.2,
+            pluck_dur_s=pluck_dur_s,
+            fade_out_s=0.010,
+        )
+        req = StrumBarRequest(
+            exercise_id=ex_id,
+            bar_index=0,
+            meter_num=4,
+            meter_den=4,
+            target_bpm=bpm,
+            swing_ratio=swing,
+            bar_start_ms=0.0,
+            bar_duration_ms=2000.0,
+            expected_slots=_slots(em, beats, expected_dirs, subdiv=Subdivision.SIXTEENTH),
+        )
+        frame = score_strum_bar(buf, guitar, req)
+        assert frame.abstain_reason == AbstainReason.NONE
+        assert len(frame.stroke_events) == 4
+        assert [ev.detected for ev in frame.stroke_events] == expected_dirs
+        assert all(abs(ev.onset_err_ms) <= max_err_ms for ev in frame.stroke_events)
 
 
 @pytest.mark.unit

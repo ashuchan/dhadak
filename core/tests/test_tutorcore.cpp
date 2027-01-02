@@ -2388,7 +2388,8 @@ void u4_mix_chord(
     double pluck_dur_s = 0.55,
     bool buzz = false,
     int omit_string = -1,
-    int stray_string = -1
+    int stray_string = -1,
+    double fade_out_s = 0.0
 ) {
     const std::vector<double> w = {1.0, 0.55, 0.30, 0.18, 0.10};
     std::vector<int> active;
@@ -2416,8 +2417,15 @@ void u4_mix_chord(
             buzz ? u3_make_buzz_pluck(freq, p_len, 2730.0, 500U + static_cast<uint32_t>(s))
                  : make_pluck(freq, p_len, w, decay_rate);
         const size_t off = static_cast<size_t>(std::llround((onset_s + static_cast<double>(idx) * spread_s) * 48000.0));
+        const size_t fade_len = (fade_out_s > 0.0) ? static_cast<size_t>(fade_out_s * 48000.0) : 0U;
         for (size_t i = 0U; i < pluck.size() && off + i < buf.size(); ++i) {
-            buf[off + i] = static_cast<float>(static_cast<double>(buf[off + i]) + static_cast<double>(pluck[i]) * per_gain);
+            double fade = 1.0;
+            if (fade_len > 0U && pluck.size() - 1U - i < fade_len) {
+                fade = static_cast<double>(pluck.size() - 1U - i) / static_cast<double>(fade_len);
+            }
+            buf[off + i] = static_cast<float>(
+                static_cast<double>(buf[off + i]) + static_cast<double>(pluck[i]) * fade * per_gain
+            );
         }
     }
 }
@@ -2721,7 +2729,33 @@ void test_strum_scorer_behavior_and_edge_cases() {
     CHECK(frame.stroke_events[0].detected == DHADAK_STROKE_DOWN);
     CHECK(frame.stroke_events[1].detected == DHADAK_STROKE_UP);
 
-    // 2. [B1] 120 BPM swung-16th (swing_ratio=0.67, 82.5 ms gap) + single-slot slope == 0.
+    // 1b. [Blocker 1] Clean G alternate voicing (3, 2, 0, 0, 3, 3) on Down & Up strokes
+    //     for both dual-voicing G and sole-voicing G-alt must not flag strings_missing (e.g., D4).
+    {
+        std::vector<float> gab(static_cast<size_t>(1.2 * 48000.0), 0.0F);
+        u4_mix_chord(gab, guitar, g2, 0.0, false, 1.0, 0.008, 3.0, 0.35);
+        u4_mix_chord(gab, guitar, g2, 0.5, true, 1.0, 0.008, 3.0, 0.35);
+        const auto g_alt_only = u4_make_chord(g2);
+        for (const auto& ch : {g_two_a, g_alt_only}) {
+            auto greq = u4_base_req(ch, 2U);
+            greq.bar_duration_ms = 1000.0;
+            CHECK(dhadak_strum_score_bar(gab.data(), gab.size(), 48000U, &guitar, &greq, &frame) ==
+                  DHADAK_STATUS_OK);
+            CHECK(frame.abstain_reason == DHADAK_ABSTAIN_NONE);
+            CHECK(frame.stroke_event_count == 2U);
+            CHECK(frame.stroke_events[0].detected == DHADAK_STROKE_DOWN);
+            CHECK(frame.stroke_events[1].detected == DHADAK_STROKE_UP);
+            CHECK(frame.stroke_events[0].articulation == DHADAK_STROKE_ART_CLEAN);
+            CHECK(frame.stroke_events[1].articulation == DHADAK_STROKE_ART_CLEAN);
+            CHECK(frame.stroke_events[0].strings_missing_count == 0U);
+            CHECK(frame.stroke_events[1].strings_missing_count == 0U);
+            CHECK(frame.stroke_events[0].extra_open_strings_count == 0U);
+            CHECK(frame.stroke_events[1].extra_open_strings_count == 0U);
+        }
+    }
+
+    // 2. [B1 / Major 1 / Blocker 2] 120 BPM swung-16th (fade-out avoids step clicks) +
+    //    dry straight/swung 120 BPM 16th bars with natural 0.45 s tails (no false HIGH_REVERB).
     std::vector<float> sw(static_cast<size_t>(2.2 * 48000.0), 0.0F);
     req = u4_base_req(em_c, 4U);
     req.swing_ratio = 0.67;
@@ -2730,10 +2764,34 @@ void test_strum_scorer_behavior_and_edge_cases() {
     for (int i = 0; i < 4; ++i) {
         req.expected_slots[i].beat_position = beats[i];
         req.expected_slots[i].subdivision = DHADAK_SUBDIV_SIXTEENTH;
-        u4_mix_chord(sw, guitar, em, times_s[i], (i % 2) == 1, 1.0, 0.008, 3.0, 0.075);
+        u4_mix_chord(sw, guitar, em, times_s[i], (i % 2) == 1, 1.0, 0.008, 3.0, 0.075, false, -1, -1, 0.010);
     }
     CHECK(dhadak_strum_score_bar(sw.data(), sw.size(), 48000U, &guitar, &req, &frame) == DHADAK_STATUS_OK);
-    CHECK(frame.stroke_event_count >= 4U);
+    CHECK(frame.abstain_reason == DHADAK_ABSTAIN_NONE);
+    CHECK(frame.stroke_event_count == 4U);
+    for (uint32_t i = 0U; i < 4U; ++i) {
+        CHECK(frame.stroke_events[i].detected == ((i % 2U == 0U) ? DHADAK_STROKE_DOWN : DHADAK_STROKE_UP));
+        CHECK(std::fabs(frame.stroke_events[i].onset_err_ms) <= 20.0);
+    }
+    for (double swing : {0.50, 0.67}) {
+        std::vector<float> ring16(static_cast<size_t>(2.2 * 48000.0), 0.0F);
+        auto r16 = u4_base_req(em_c, 4U);
+        r16.swing_ratio = swing;
+        const double r_times[4] = {0.0, 0.5 * swing * 0.5, 0.5 * 0.5, (0.5 + 0.5 * swing) * 0.5};
+        for (int i = 0; i < 4; ++i) {
+            r16.expected_slots[i].beat_position = beats[i];
+            r16.expected_slots[i].subdivision = DHADAK_SUBDIV_SIXTEENTH;
+            u4_mix_chord(ring16, guitar, em, r_times[i], (i % 2) == 1, 1.0, 0.008, 3.0, 0.45);
+        }
+        CHECK(dhadak_strum_score_bar(ring16.data(), ring16.size(), 48000U, &guitar, &r16, &frame) ==
+              DHADAK_STATUS_OK);
+        CHECK(frame.abstain_reason == DHADAK_ABSTAIN_NONE);
+        CHECK(frame.rt60_proxy_ms <= 450.0);
+        CHECK(frame.stroke_event_count == 4U);
+        for (uint32_t i = 0U; i < 4U; ++i) {
+            CHECK(std::fabs(frame.stroke_events[i].onset_err_ms) <= 30.0);
+        }
+    }
 
     // 3. [M1-R] Chuck tau=20ms @ -6dBFS, tau=30ms @ -12dBFS, tau=45ms @ -12dBFS + secondary knock rejection.
     struct ChuckCase { double tau; double db; };
