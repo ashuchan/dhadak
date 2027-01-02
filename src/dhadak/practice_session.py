@@ -10,12 +10,13 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import logging
 import math
 import secrets
 import threading
 from array import array
 from collections import deque
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -53,11 +54,10 @@ from dhadak.instrument_profile import (
     get_seed_profile,
 )
 from dhadak.pedagogy_policy import (
-    DEFAULT_BPM_SIMPLIFY_FACTOR,
-    DEFAULT_MIN_SPEED_FACTOR,
     DrillGraph,
     LadderAction,
     LadderState,
+    PolicyConfig,
     PolicyDirective,
     _compute_directive_id,
     evaluate_policy,
@@ -98,6 +98,7 @@ MAX_AUDIO_SECONDS = 20.0
 MAX_AUDIO_SAMPLES = NATIVE_SAMPLE_RATE_HZ * 20
 MIN_BAR_AUDIO_SAMPLES = DSP_WINDOW_SIZE
 
+_LOGGER = logging.getLogger(__name__)
 _ALLOWED_HANDEDNESS = frozenset({"right", "left"})
 _ACCENT_TO_ENUM = {
     "strong": AccentLevel.STRONG,
@@ -299,9 +300,15 @@ def _gesture_to_slot_enums(event: TabEvent) -> tuple[GestureType, StrokeLabel]:
 def _extract_window_coaching_hints(
     candidate_window: Sequence[DiagnosticTelemetryFrame],
     fallback_frame: DiagnosticTelemetryFrame,
+    *,
+    detuned_cents_threshold: float | None = None,
 ) -> tuple[TimingDriftLabel, bool, bool]:
     """Derive renderer hints from scored window frames so copy matches aggregate diagnosis."""
-    detuned_limit = AggregatorConfig().detuned_cents_threshold
+    detuned_limit = (
+        AggregatorConfig().detuned_cents_threshold
+        if detuned_cents_threshold is None
+        else detuned_cents_threshold
+    )
     scored_frames = [
         f
         for f in candidate_window
@@ -463,7 +470,13 @@ def _make_status_directive(
 
 
 class PracticeSession:
-    """Thread-safe volatile-RAM session wiring U1-U7 and Appendix G feedback logging."""
+    """Thread-safe volatile-RAM session wiring U1-U7 and Appendix G feedback logging.
+
+    ``telemetry_observer`` is strictly for local developer diagnostic and tuning sessions
+    (it receives ``coach_text``, ``rejected_verifier_layers``, and
+    ``rejected_verifier_reasons``) and MUST NEVER be wired to production Appendix G
+    feedback export or remote upload paths.
+    """
 
     def __init__(
         self,
@@ -475,8 +488,30 @@ class PracticeSession:
         exercise_id: str | None = None,
         coach_provider: CoachCandidateProvider | None = None,
         library_path: Path | None = None,
+        aggregator_config: AggregatorConfig | None = None,
+        policy_config: PolicyConfig | None = None,
+        telemetry_observer: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
+        if aggregator_config is not None and not isinstance(aggregator_config, AggregatorConfig):
+            raise TypeError(
+                "aggregator_config must be an AggregatorConfig or None, "
+                f"got {type(aggregator_config).__name__}"
+            )
+        if policy_config is not None and not isinstance(policy_config, PolicyConfig):
+            raise TypeError(
+                f"policy_config must be a PolicyConfig or None, got {type(policy_config).__name__}"
+            )
+        if telemetry_observer is not None and not callable(telemetry_observer):
+            raise TypeError(
+                "telemetry_observer must be callable or None, "
+                f"got {type(telemetry_observer).__name__}"
+            )
         self._library_path = library_path
+        self._aggregator_config = (
+            AggregatorConfig() if aggregator_config is None else aggregator_config
+        )
+        self._policy_config = PolicyConfig() if policy_config is None else policy_config
+        self._telemetry_observer = telemetry_observer
         self._lock = threading.RLock()
         self._graph = DrillGraph(load_starter_drills())
         self._profile = self._build_profile(profile_id, capo_fret, handedness)
@@ -596,8 +631,24 @@ class PracticeSession:
         with self._lock:
             return self._mic_state == "listening" and self._capture is not None
 
+    def _emit_telemetry(self, payload: dict[str, Any]) -> None:
+        """Invoke the local-only diagnostic observer outside lock after PCM zero-wipe.
+
+        NEVER wire observer output (which includes coaching text and verifier failure
+        reasons) to production Appendix G feedback export or remote upload paths.
+        """
+        observer = self._telemetry_observer
+        if observer is None:
+            return
+        try:
+            observer(payload)
+        except Exception as exc:
+            _LOGGER.warning("telemetry_observer failed: %s", type(exc).__name__)
+
     def _speed_floor_and_can_simplify(self, lesson: TabLesson) -> tuple[float, bool]:
-        speed_floor = round(max(lesson.target_bpm * DEFAULT_MIN_SPEED_FACTOR, MIN_TARGET_BPM), 2)
+        speed_floor = round(
+            max(lesson.target_bpm * self._policy_config.min_speed_factor, MIN_TARGET_BPM), 2
+        )
         can_simplify = (
             self._state.current_bpm > speed_floor or self._state.simplification_tier_index > 0
         )
@@ -775,9 +826,29 @@ class PracticeSession:
             with self._lock:
                 self._assert_generations_locked(mic_gen, state_gen)
                 self._last_tune_result = result
-                return self.snapshot()
+                telemetry = {
+                    "event": "tuner",
+                    "profile_id": profile.profile_id,
+                    "capo_fret": profile.capo_fret,
+                    "handedness": profile.handedness,
+                    "status": result.status.name,
+                    "abstain_reason": result.abstain_reason.name,
+                    "has_pitch": result.has_pitch,
+                    "matched_string_index": result.matched_string_index,
+                    "target_midi": result.target_midi,
+                    "target_freq_hz": result.target_freq_hz,
+                    "detected_freq_hz": result.detected_freq_hz,
+                    "cents_offset": result.cents_offset,
+                    "confidence": result.confidence,
+                    "fundamental_salience": result.fundamental_salience,
+                    "harmonic_salience": result.harmonic_salience,
+                    "is_detuned": result.is_detuned,
+                }
+                snap = self.snapshot()
         finally:
             _zero_wipe_f32_array(buf)
+        self._emit_telemetry(telemetry)
+        return snap
 
     def check_string_audio(
         self,
@@ -822,9 +893,28 @@ class PracticeSession:
                 self._assert_generations_locked(mic_gen, state_gen)
                 if resolved_idx is not None:
                     self._string_checks[resolved_idx] = result
-                return self.snapshot()
+                telemetry = {
+                    "event": "string_check",
+                    "profile_id": profile.profile_id,
+                    "capo_fret": profile.capo_fret,
+                    "requested_string_index": idx,
+                    "resolved_string_index": resolved_idx,
+                    "matched_string_index": result.matched_string_index,
+                    "classification": result.classification.name,
+                    "abstain_reason": result.abstain_reason.name,
+                    "expected_tau_ms": result.expected_tau_ms,
+                    "measured_tau_ms": result.measured_tau_ms,
+                    "decay_ratio": result.decay_ratio,
+                    "rattle_ratio_2_6khz": result.rattle_ratio_2_6khz,
+                    "fundamental_salience": result.fundamental_salience,
+                    "upper_harmonic_ratio": result.upper_harmonic_ratio,
+                    "confidence": result.confidence,
+                }
+                snap = self.snapshot()
         finally:
             _zero_wipe_f32_array(buf)
+        self._emit_telemetry(telemetry)
+        return snap
 
     def score_bar_audio(
         self,
@@ -883,16 +973,24 @@ class PracticeSession:
                     raise SessionConflictError("session changed during bar scoring")
                 # Compute over a local candidate window so any failure leaves session state intact.
                 candidate_window = (*self._bar_window, frame)[-MAX_WINDOW_BARS:]
-                summary = aggregate_diagnosis(candidate_window, lesson=lesson, pain_stop=pain)
+                summary = aggregate_diagnosis(
+                    candidate_window,
+                    lesson=lesson,
+                    config=self._aggregator_config,
+                    pain_stop=pain,
+                )
                 directive = evaluate_policy(
                     summary,
                     state,
                     self._graph,
+                    config=self._policy_config,
                     elapsed_seconds=elapsed,
                     pain_stop=pain,
                 )
                 timing_drift, is_missed, is_dead = _extract_window_coaching_hints(
-                    candidate_window, frame
+                    candidate_window,
+                    frame,
+                    detuned_cents_threshold=self._aggregator_config.detuned_cents_threshold,
                 )
                 non_abstained = [
                     ev
@@ -915,6 +1013,73 @@ class PracticeSession:
                     is_missed_strum=is_missed,
                     is_dead_string=is_dead,
                 )
+                snr_bucket = bucket_snr_db(frame.snr_db, abstain_reason=frame.abstain_reason)
+                # Snapshot local-only diagnostic telemetry before any ADVANCE_DRILL/SIMPLIFY reset.
+                telemetry = {
+                    "event": "bar_scored",
+                    "exercise_id": frame.exercise_id,
+                    "bar_index": frame.bar_index,
+                    "scored_bpm": state.current_bpm,
+                    "next_bpm": directive.target_bpm,
+                    "next_exercise_id": directive.exercise_id,
+                    "simplification_tier": directive.simplification_tier,
+                    "profile_id": frame.instrument_profile_id,
+                    "capo_fret": frame.capo_fret,
+                    "bar_abstain_reason": frame.abstain_reason.name,
+                    "window_abstain_reason": directive.abstain_reason.name,
+                    "snr_db": frame.snr_db,
+                    "snr_bucket": snr_bucket,
+                    "clipping_flag": frame.clipping_flag,
+                    "rt60_proxy_ms": frame.rt60_proxy_ms,
+                    "frame_confidence": frame.confidence,
+                    "tuning_offset_cents_max": frame.tuning_offset_cents_max,
+                    "loopback_offset_ms": frame.loopback_offset_ms,
+                    "timing_drift_label": frame.timing_drift.label.name,
+                    "timing_drift_mean_ms": frame.timing_drift.mean_ms,
+                    "timing_drift_slope_ms_per_beat": frame.timing_drift.slope_ms_per_beat,
+                    "timing_drift_iqr_ms": frame.timing_drift.iqr_ms,
+                    "chord_switch_delay_ms": frame.chord_switch_delay_ms,
+                    "stroke_events": [
+                        {
+                            "slot": ev.slot,
+                            "expected": ev.expected.name,
+                            "detected": ev.detected.name,
+                            "onset_err_ms": ev.onset_err_ms,
+                            "rms_rel_db": ev.rms_rel_db,
+                            "dir_conf": ev.dir_conf,
+                            "accent_ok": ev.accent_ok,
+                            "articulation": ev.articulation.name,
+                            "strings_missing": list(ev.strings_missing),
+                            "extra_open_strings": list(ev.extra_open_strings),
+                            "slot_abstain_reason": ev.slot_abstain_reason.name,
+                        }
+                        for ev in frame.stroke_events
+                    ],
+                    "primary_fault": directive.primary_fault.name,
+                    "detected_faults": [f.name for f in directive.detected_faults],
+                    "ladder_action": directive.ladder_action.name,
+                    "clean_streak": directive.next_state.clean_streak,
+                    "fail_streak": directive.next_state.fail_streak,
+                    "coach_situation": coaching.situation.name,
+                    "coach_source": coaching.source,
+                    "used_fallback": coaching.used_fallback,
+                    "fallback_reason": coaching.fallback_reason,
+                    "ai_badge_required": coaching.ai_badge_required,
+                    "coach_text": coaching.text,
+                    "verifier_passed": coaching.verification.passed,
+                    "verifier_failed_layers": list(coaching.verification.failed_layers),
+                    "verifier_reasons": list(coaching.verification.reasons),
+                    "rejected_verifier_layers": (
+                        []
+                        if coaching.rejected_verification is None
+                        else list(coaching.rejected_verification.failed_layers)
+                    ),
+                    "rejected_verifier_reasons": (
+                        []
+                        if coaching.rejected_verification is None
+                        else list(coaching.rejected_verification.reasons)
+                    ),
+                }
                 self._bar_window.append(frame)
                 # Anchor Appendix G metadata to the just-scored frame before any ADVANCE reset.
                 self._last_feedback_meta = {
@@ -922,7 +1087,7 @@ class PracticeSession:
                     "bar_index": frame.bar_index,
                     "fault_enum": directive.primary_fault.name,
                     "profile_id": frame.instrument_profile_id,
-                    "snr_bucket": bucket_snr_db(frame.snr_db, abstain_reason=frame.abstain_reason),
+                    "snr_bucket": snr_bucket,
                     "abstain_enum": frame.abstain_reason.name,
                 }
                 self._scored_bar_seq += 1
@@ -956,9 +1121,11 @@ class PracticeSession:
                     self._bar_index = frame.bar_index + 1
                     self._prev_chord = request.expected_slots[-1].chord
                     self._string_check_prompt_active = has_mud
-                return self.snapshot()
+                snap = self.snapshot()
         finally:
             _zero_wipe_f32_array(buf)
+        self._emit_telemetry(telemetry)
+        return snap
 
     def simplify_drill(self) -> dict[str, Any]:
         """Step tempo/tier down manually (or emit clean HOLD at the floor) via CoachRenderer."""
@@ -969,7 +1136,7 @@ class PracticeSession:
             if can_simplify:
                 next_bpm = (
                     max(
-                        round(prev_state.current_bpm * DEFAULT_BPM_SIMPLIFY_FACTOR, 2),
+                        round(prev_state.current_bpm * self._policy_config.bpm_simplify_factor, 2),
                         speed_floor,
                     )
                     if prev_state.current_bpm > speed_floor
@@ -1053,7 +1220,10 @@ class PracticeSession:
             except ValueError as exc:
                 raise SessionConflictError(str(exc)) from exc
             self._last_logged_seq = self._last_scored_seq
-            return self.snapshot()
+            telemetry = {"event": "played_it_right", **self._last_feedback_meta}
+            snap = self.snapshot()
+        self._emit_telemetry(telemetry)
+        return snap
 
     def _build_chord_vms(self, lesson: TabLesson) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         voicing_profile_id = resolve_voicing_profile_id(

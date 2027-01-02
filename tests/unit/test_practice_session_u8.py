@@ -713,3 +713,215 @@ def test_score_bar_window_coaching_hints_advance_feedback_cap_and_voicing_confli
             session.update_profile(capo_fret=3)
     finally:
         session.close()
+
+
+def test_practice_session_configs_and_telemetry_observer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dhadak.diagnosis_aggregator import AggregatorConfig
+    from dhadak.pedagogy_policy import PolicyConfig
+
+    with pytest.raises(TypeError, match="aggregator_config"):
+        PracticeSession(feedback_dir=tmp_path / "bad_agg", aggregator_config="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="policy_config"):
+        PracticeSession(feedback_dir=tmp_path / "bad_pol", policy_config="bad")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="telemetry_observer"):
+        PracticeSession(feedback_dir=tmp_path / "bad_obs", telemetry_observer=123)  # type: ignore[arg-type]
+
+    def _make_frame(
+        lid: str,
+        bar_idx: int,
+        drift: TimingDriftLabel,
+        art: StrokeArticulation,
+        *,
+        abstain: AbstainReason = AbstainReason.NONE,
+        tuning_offset_cents_max: float = 0.0,
+    ) -> DiagnosticTelemetryFrame:
+        return DiagnosticTelemetryFrame(
+            schema_version="1.1.0",
+            instrument_profile_id="guitar_steel_standard",
+            exercise_id=lid,
+            bar_index=bar_idx,
+            meter="4/4",
+            target_bpm=60.0,
+            swing_ratio=0.5,
+            capo_fret=0,
+            loopback_offset_ms=0.0,
+            loopback_source=LoopbackSource.CHIRP_SAFE_DB,
+            snr_db=20.0,
+            clipping_flag=False,
+            rt60_proxy_ms=100.0,
+            tuning_offset_cents_max=tuning_offset_cents_max,
+            confidence=0.9,
+            abstain_reason=abstain,
+            timing_drift=TimingDrift(0.0, 0.0, 2.0, drift),
+            chord_switch_delay_ms=None,
+            stroke_events=(
+                StrokeEvent(
+                    slot=0,
+                    expected=StrokeLabel.DOWN,
+                    detected=StrokeLabel.DOWN,
+                    dir_conf=0.9,
+                    onset_err_ms=0.0,
+                    rms_rel_db=0.0,
+                    accent_ok=True,
+                    articulation=art,
+                    strings_missing=(),
+                    extra_open_strings=(),
+                    slot_abstain_reason=SlotAbstainReason.NONE,
+                ),
+            ),
+        )
+
+    events: list[dict[str, object]] = []
+    lock_free_in_observer: list[bool] = []
+    custom_agg = AggregatorConfig(detuned_cents_threshold=15.0)
+    custom_pol = PolicyConfig(bpm_simplify_factor=0.80, min_speed_factor=0.60)
+    session_ref: list[PracticeSession] = []
+
+    def _record(payload: dict[str, object]) -> None:
+        if session_ref:
+            probe_result: list[bool] = []
+
+            def _probe() -> None:
+                got = session_ref[0]._lock.acquire(blocking=False)
+                probe_result.append(got)
+                if got:
+                    session_ref[0]._lock.release()
+
+            t = threading.Thread(target=_probe)
+            t.start()
+            t.join(timeout=2.0)
+            lock_free_in_observer.append(probe_result == [True])
+        events.append(payload)
+
+    session = PracticeSession(
+        feedback_dir=tmp_path / "fb_obs",
+        aggregator_config=custom_agg,
+        policy_config=custom_pol,
+        telemetry_observer=_record,
+    )
+    session_ref.append(session)
+    try:
+        session.start_mic(permission_granted=True)
+        # 1. Custom policy_config propagates to simplify_drill.
+        start_bpm = session.snapshot()["beat_pulse"]["speed_value"]
+        simplified_bpm = session.simplify_drill()["beat_pulse"]["speed_value"]
+        assert simplified_bpm == round(start_bpm * 0.80, 2)
+
+        # 2. Tuner event.
+        pluck = generate_string_pluck(82.41, duration_s=0.2)
+        session.evaluate_tuner_audio(pluck)
+        assert events[-1]["event"] == "tuner"
+        assert events[-1]["has_pitch"] is True
+        assert isinstance(events[-1]["status"], str)
+        assert events[-1]["status"] == str(events[-1]["status"]).upper()
+
+        # 3. String check event includes requested, resolved, and matched indices.
+        session.check_string_audio(pluck, string_index=0)
+        sc_ev = events[-1]
+        assert sc_ev["event"] == "string_check"
+        assert sc_ev["requested_string_index"] == 0
+        assert sc_ev["resolved_string_index"] == 0
+        assert "matched_string_index" in sc_ev
+        assert sc_ev["classification"] in {"CLEAN", "BUZZ", "DEAD", "ABSTAIN"}
+
+        # 4. bar_scored emits exact verified StrokeEvent fields and pre-reset snapshot.
+        lid = session.snapshot()["exercise_id"]
+        pcm = _make_bar_pcm(2.0)
+        clean_frame = _make_frame(lid, 0, TimingDriftLabel.ON_TIME, StrokeArticulation.CLEAN)
+        monkeypatch.setattr(ps_mod, "score_strum_bar", lambda *_a, **_k: clean_frame)
+        session.score_bar_audio(pcm)
+        bar_ev = events[-1]
+        assert bar_ev["event"] == "bar_scored"
+        assert bar_ev["bar_abstain_reason"] == "NONE"
+        assert bar_ev["window_abstain_reason"] == "NONE"
+        assert bar_ev["exercise_id"] == lid
+        assert bar_ev["bar_index"] == 0
+        assert bar_ev["scored_bpm"] == simplified_bpm
+        assert "chord_match_score" not in json.dumps(bar_ev)
+        slot_keys = set(bar_ev["stroke_events"][0].keys())  # type: ignore[index]
+        assert slot_keys == {
+            "slot",
+            "expected",
+            "detected",
+            "onset_err_ms",
+            "rms_rel_db",
+            "dir_conf",
+            "accent_ok",
+            "articulation",
+            "strings_missing",
+            "extra_open_strings",
+            "slot_abstain_reason",
+        }
+
+        # Single silent bar after clean bar preserves bar vs window abstain distinction.
+        silent_frame = _make_frame(
+            lid,
+            1,
+            TimingDriftLabel.ON_TIME,
+            StrokeArticulation.ABSTAIN,
+            abstain=AbstainReason.SILENT,
+        )
+        monkeypatch.setattr(ps_mod, "score_strum_bar", lambda *_a, **_k: silent_frame)
+        session.score_bar_audio(pcm)
+        sil_ev = events[-1]
+        assert sil_ev["bar_abstain_reason"] == "SILENT"
+        assert sil_ev["window_abstain_reason"] == "NONE"
+
+        # 5. played_it_right emits exact 6 Appendix G keys + event tag.
+        session.record_played_it_right()
+        fb_ev = events[-1]
+        assert fb_ev["event"] == "played_it_right"
+        assert set(fb_ev.keys()) == FEEDBACK_KEYS | {"event"}
+
+        # 6. ADVANCE_DRILL snapshots pre-reset exercise_id and bar_index.
+        bar_counter = 2
+
+        def _adv_frame(*_a: object, **_k: object) -> DiagnosticTelemetryFrame:
+            nonlocal bar_counter
+            snap_id = session.snapshot()["exercise_id"]
+            out = _make_frame(
+                snap_id, bar_counter, TimingDriftLabel.ON_TIME, StrokeArticulation.CLEAN
+            )
+            bar_counter += 1
+            return out
+
+        monkeypatch.setattr(ps_mod, "score_strum_bar", _adv_frame)
+        adv_ev = None
+        for _ in range(45):
+            session.score_bar_audio(pcm)
+            cand = events[-1]
+            if cand["ladder_action"] == "ADVANCE_DRILL":
+                adv_ev = cand
+                break
+        assert adv_ev is not None
+        assert adv_ev["exercise_id"] == lid
+        assert adv_ev["next_exercise_id"] != lid
+        assert lock_free_in_observer and all(lock_free_in_observer)
+
+        # 7. Custom aggregator_config.detuned_cents_threshold=15.0 triggers RETUNE at 16.0 cents.
+        detuned_frame = _make_frame(
+            session.snapshot()["exercise_id"],
+            0,
+            TimingDriftLabel.ON_TIME,
+            StrokeArticulation.CLEAN,
+            tuning_offset_cents_max=16.0,
+        )
+        monkeypatch.setattr(ps_mod, "score_strum_bar", lambda *_a, **_k: detuned_frame)
+        session.score_bar_audio(pcm)
+        assert events[-1]["primary_fault"] == "RETUNE"
+    finally:
+        session.close()
+
+    # 7. Observer exception is isolated and never breaks live scoring.
+    def _boom(_payload: dict[str, object]) -> None:
+        raise RuntimeError("observer failed")
+
+    bad_obs_session = PracticeSession(feedback_dir=tmp_path / "fb_boom", telemetry_observer=_boom)
+    try:
+        bad_obs_session.start_mic(permission_granted=True)
+        snap = bad_obs_session.evaluate_tuner_audio(generate_string_pluck(82.41, duration_s=0.2))
+        assert snap["tuner"]["status"] != ""
+    finally:
+        bad_obs_session.close()
