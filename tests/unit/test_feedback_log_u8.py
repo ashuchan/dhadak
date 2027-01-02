@@ -169,7 +169,10 @@ def test_feedback_logger_validation_and_link_junction_guards(
         FeedbackLogger(real_dir, session_id="s_sym")
 
     monkeypatch.setattr(Path, "is_symlink", lambda self: False)
-    monkeypatch.setattr(os.path, "isjunction", lambda p: Path(p) == real_dir, raising=False)
+    real_dir_str = os.fspath(real_dir)
+    monkeypatch.setattr(
+        os.path, "isjunction", lambda p: os.fspath(p) == real_dir_str, raising=False
+    )
     with pytest.raises(ValueError, match="symlinks or junctions"):
         FeedbackLogger(real_dir, session_id="s_junc")
 
@@ -183,7 +186,8 @@ def test_feedback_logger_validation_and_link_junction_guards(
     orig_lstat = os.lstat
 
     def _fake_lstat(p: object) -> object:
-        if Path(str(p)) == real_dir:
+        # Compare via os.fspath so Path(str(p)) does not instantiate WindowsPath on Linux.
+        if os.fspath(p) == real_dir_str:  # type: ignore[arg-type]
             return _FakeReparseStat()
         return orig_lstat(p)  # type: ignore[arg-type]
 
